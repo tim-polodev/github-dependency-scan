@@ -230,3 +230,133 @@ pip install pre-commit
 pre-commit install
 ```
 
+---
+
+## Dashboard & API
+
+Starting from this version, the project includes a **real-time vulnerability monitoring dashboard** and a **REST API** for accessing scan data.
+
+### Architecture
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                    Kubernetes Cluster                    │
+├─────────────────────────────────────────────────────────┤
+│                                                           │
+│  ┌──────────────────────────────────────────────────┐  │
+│  │         API Dashboard Deployment (replicas=2)    │  │
+│  ├──────────────────────────────────────────────────┤  │
+│  │  Container 1: FastAPI (port 8000)              │  │
+│  │  - Serves /api/v1/* endpoints                   │  │
+│  │  - Connects to MongoDB                          │  │
+│  │                                                  │  │
+│  │  Container 2: React Dashboard (port 3000)       │  │
+│  │  - Interactive vulnerability visualization       │  │
+│  │  - Real-time data from API                      │  │
+│  └──────────────────────────────────────────────────┘  │
+│                                                           │
+│  MongoDB (External or Cluster)                          │
+│  ├─ Stores scan_results from scanner                    │
+│  └─ Accessed by API for queries                         │
+│                                                           │
+│  Daily CronJob: Scanner                                 │
+│  └─ Runs OWASP Dependency-Check                        │
+│     Saves results to MongoDB                            │
+│                                                           │
+└─────────────────────────────────────────────────────────┘
+```
+
+### Quick Start: Docker Compose
+
+For local development, run everything with one command:
+
+```bash
+docker-compose up -d
+```
+
+Access:
+- **Dashboard**: http://localhost:3000
+- **API**: http://localhost:8000
+- **API Docs**: http://localhost:8000/docs
+
+### API Endpoints
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/health` | Health check & MongoDB status |
+| GET | `/api/v1/scans` | List scans with pagination |
+| GET | `/api/v1/scans/{id}` | Get scan details |
+| GET | `/api/v1/vulnerabilities` | List vulnerabilities (filterable) |
+| GET | `/api/v1/vulnerabilities/summary` | Aggregated severity counts |
+| GET | `/api/v1/remediation/status` | Remediation progress metrics |
+| GET | `/api/v1/statistics/trends` | Daily vulnerability trends |
+| GET | `/api/v1/statistics/by_repo` | Per-repository breakdown |
+
+### Dashboard Features
+
+- **Overview Dashboard**: Summary cards and real-time charts
+- **Scans**: Browse scan history with timestamps and vulnerability counts
+- **Vulnerabilities**: Search and filter by severity, status, CVE ID
+- **Remediation**: Track fix progress and remediation timeline
+- **Trends**: 30-day vulnerability trend visualization
+
+### Deployment to Kubernetes
+
+Generic deployment templates are in `k8s-templates/`:
+
+```bash
+# Copy to local (ignored) directory
+cp -r k8s-templates k8s
+
+# Edit k8s/api-dashboard-deployment.yaml to set:
+# - Image references to your registry
+# - MongoDB connection URI in Secret
+# - CORS origins for dashboard
+
+# Deploy
+kubectl apply -f k8s/api-dashboard-deployment.yaml
+```
+
+### Configuration
+
+**API Server**:
+- `API_HOST`: Host to bind to (default: 0.0.0.0)
+- `API_PORT`: Port (default: 8000)
+- `MONGODB_URI`: MongoDB connection string
+- `LOG_LEVEL`: Logging level (INFO, DEBUG, etc.)
+- `API_CORS_ORIGINS`: Allowed origins (e.g., `http://dashboard.example.com`)
+
+**Dashboard**:
+- `REACT_APP_API_URL`: API endpoint URL (e.g., `http://localhost:8000/api/v1`)
+
+### Development
+
+```bash
+# Install API dependencies
+pip install -r requirements.txt
+
+# Run API server
+python -m uvicorn api.main:app --reload
+
+# In another terminal, start dashboard
+cd dashboard
+npm install
+npm start
+```
+
+### Testing
+
+```bash
+# Test API endpoints
+pytest tests/
+
+# Test dashboard (React components)
+cd dashboard
+npm test
+```
+
+### Documentation
+
+- **[API Setup Guide](docs/API_SETUP.md)** - API configuration, endpoints, troubleshooting
+- **[Dashboard Setup Guide](docs/DASHBOARD_SETUP.md)** - Dashboard development, deployment
+

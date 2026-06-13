@@ -1,0 +1,88 @@
+.dashboard-page {
+  padding: 20px;
+}
+
+.dashboard-page h2 {
+  margin-top: 0;
+  color: #2c3e50;
+}
+
+.dashboard-grid {
+  display: grid;
+  gap: 20px;
+}
+
+.summary-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 15px;
+}
+
+.card {
+  background: white;
+  padding: 20px;
+  border-radius: 8px;
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
+  text-align: center;
+  border-left: 4px solid;
+}
+
+.card-number {
+  font-size: 32px;
+  font-weight: bold;
+  margin-bottom: 10px;
+}
+
+.card-label {
+  font-size: 12px;
+  color: #7f8c8d;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+}
+
+.card-total {
+  border-left-color: #3498db;
+  .card-number {
+    color: #3498db;
+  }
+}
+
+.card-critical {
+  border-left-color: #e74c3c;
+  .card-number {
+    color: #e74c3c;
+  }
+}
+
+.card-high {
+  border-left-color: #f39c12;
+  .card-number {
+    color: #f39c12;
+  }
+}
+
+.card-medium {
+  border-left-color: #f1c40f;
+  .card-number {
+    color: #f39c12;
+  }
+}
+
+.card-low {
+  border-left-color: #27ae60;
+  .card-number {
+    color: #27ae60;
+  }
+}
+
+.loading {
+  text-align: center;
+  padding: 40px;
+  color: #7f8c8d;
+}
+
+.error {
+  text-align: center;
+  padding: 40px;
+  color: #e74c3c;
+}

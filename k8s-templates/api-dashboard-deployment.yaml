@@ -1,0 +1,123 @@
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: api-dashboard-config
+  namespace: default
+data:
+  API_HOST: "0.0.0.0"
+  API_PORT: "8000"
+  LOG_LEVEL: "INFO"
+  API_CORS_ORIGINS: "*"
+
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: api-dashboard-credentials
+  namespace: default
+type: Opaque
+stringData:
+  MONGODB_URI: "mongodb://user:password@mongodb-host:27017/dependency_check"
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api-dashboard
+  namespace: default
+  labels:
+    app: dependency-check-api-dashboard
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: dependency-check-api-dashboard
+  template:
+    metadata:
+      labels:
+        app: dependency-check-api-dashboard
+    spec:
+      containers:
+      - name: api
+        image: dependency-check-api:latest
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 8000
+          name: api
+        envFrom:
+        - configMapRef:
+            name: api-dashboard-config
+        - secretRef:
+            name: api-dashboard-credentials
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "250m"
+          limits:
+            memory: "512Mi"
+            cpu: "500m"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 10
+          periodSeconds: 30
+          timeoutSeconds: 5
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 3
+          failureThreshold: 3
+
+      - name: dashboard
+        image: dependency-check-dashboard:latest
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 3000
+          name: dashboard
+        resources:
+          requests:
+            memory: "128Mi"
+            cpu: "100m"
+          limits:
+            memory: "256Mi"
+            cpu: "200m"
+        livenessProbe:
+          httpGet:
+            path: /
+            port: 3000
+          initialDelaySeconds: 15
+          periodSeconds: 30
+          timeoutSeconds: 5
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 3000
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 3
+          failureThreshold: 3
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-dashboard-service
+  namespace: default
+spec:
+  type: ClusterIP
+  selector:
+    app: dependency-check-api-dashboard
+  ports:
+  - name: api
+    port: 8000
+    targetPort: 8000
+  - name: dashboard
+    port: 80
+    targetPort: 3000
