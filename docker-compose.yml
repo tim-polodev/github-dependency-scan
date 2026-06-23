@@ -10,6 +10,12 @@ services:
       MONGO_INITDB_DATABASE: dependency_check
     volumes:
       - mongodb_data:/data/db
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/run/mongodb
     healthcheck:
       test: echo 'db.runCommand("ping").ok' | mongosh localhost:27017/test --quiet
       interval: 10s

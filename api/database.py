@@ -42,10 +42,10 @@ class MongoDB:
     
     @classmethod
     def get_db(cls):
-        """Get dependency_check database."""
+        """Get database from connection (uses URI default DB)."""
         if cls.client is None:
             cls.connect()
-        return cls.client.dependency_check
+        return cls.client.get_default_database()
     
     @classmethod
     def get_collection(cls, collection_name: str):

@@ -4,7 +4,7 @@ from typing import List
 from fastapi import APIRouter, Query, HTTPException
 from bson import ObjectId
 from api.database import db
-from api.models import ScanMetadata
+from api.models import ScanMetadata, SeverityBreakdown
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -14,16 +14,17 @@ router = APIRouter()
 async def list_scans(
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
-    start_date: datetime = Query(None),
-    end_date: datetime = Query(None),
-    repository: str = Query(None),
+    repo_name: str = Query(None),
+    start_date: str = Query(None),
+    end_date: str = Query(None),
 ):
     """List scans with pagination and optional filtering."""
     try:
         collection = db.get_collection("scan_results")
-        
-        # Build filter query
+
         filter_query = {}
+        if repo_name:
+            filter_query["repo_name"] = {"$regex": repo_name, "$options": "i"}
         if start_date or end_date:
             date_filter = {}
             if start_date:
@@ -31,32 +32,33 @@ async def list_scans(
             if end_date:
                 date_filter["$lte"] = end_date
             filter_query["timestamp"] = date_filter
-        
-        if repository:
-            filter_query["repository"] = repository
-        
-        # Query scans
+
         scans = list(
             collection.find(filter_query)
             .sort("timestamp", -1)
             .skip(offset)
             .limit(limit)
         )
-        
-        return [
-            ScanMetadata(
+
+        results = []
+        for scan in scans:
+            sb = scan.get("severity_breakdown", {})
+            results.append(ScanMetadata(
                 _id=str(scan["_id"]),
+                repo_name=scan.get("repo_name", "unknown"),
                 timestamp=scan.get("timestamp"),
-                repository=scan.get("repository", "unknown"),
-                duration_seconds=scan.get("duration_seconds", 0),
                 total_vulnerabilities=scan.get("total_vulnerabilities", 0),
-                critical_count=scan.get("critical_count", 0),
-                high_count=scan.get("high_count", 0),
-                medium_count=scan.get("medium_count", 0),
-                low_count=scan.get("low_count", 0),
-            )
-            for scan in scans
-        ]
+                severity_breakdown=SeverityBreakdown(
+                    CRITICAL=sb.get("CRITICAL", 0),
+                    HIGH=sb.get("HIGH", 0),
+                    MEDIUM=sb.get("MEDIUM", 0),
+                    LOW=sb.get("LOW", 0),
+                    INFO=sb.get("INFO", 0),
+                    UNSPECIFIED=sb.get("UNSPECIFIED", 0),
+                ),
+                findings_count=len(scan.get("findings", [])),
+            ))
+        return results
     except Exception as e:
         logger.error(f"Error listing scans: {e}")
         raise HTTPException(status_code=500, detail="Failed to retrieve scans")
@@ -64,22 +66,20 @@ async def list_scans(
 
 @router.get("/scans/{scan_id}", response_model=dict)
 async def get_scan(scan_id: str):
-    """Retrieve a single scan with full details."""
+    """Retrieve a single scan with full details including findings."""
     try:
         collection = db.get_collection("scan_results")
-        
-        # Validate scan_id is a valid MongoDB ObjectId
+
         try:
             object_id = ObjectId(scan_id)
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid scan ID format")
-        
+
         scan = collection.find_one({"_id": object_id})
-        
+
         if not scan:
             raise HTTPException(status_code=404, detail="Scan not found")
-        
-        # Convert ObjectId to string for JSON serialization
+
         scan["_id"] = str(scan["_id"])
         return scan
     except HTTPException:

@@ -17,7 +17,12 @@ const retryRequest = async (config, maxRetries = 3, backoffMs = 100) => {
       return await apiClient(config);
     } catch (error) {
       const isLastAttempt = i === maxRetries - 1;
-      const isRetryable = error.response?.status >= 500 || error.code === 'ECONNABORTED';
+      const isRetryable =
+        error.response?.status >= 500 ||
+        error.code === 'ECONNABORTED' ||
+        error.code === 'ERR_NETWORK' ||
+        error.code === 'ERR_CONNECTION_REFUSED' ||
+        !error.response; // no response = network error
 
       if (isLastAttempt || !isRetryable) {
         throw error;
@@ -57,11 +62,11 @@ export const api = {
   getScan: (scanId) => retryRequest({ method: 'GET', url: `/scans/${scanId}` }),
 
   // Vulnerabilities
-  getVulnerabilities: (severity = null, limit = 50, offset = 0, search = null, status = null) => {
+  getVulnerabilities: (severity = null, limit = 50, offset = 0, search = null, repoName = null) => {
     const params = { limit, offset };
     if (severity) params.severity = severity;
     if (search) params.search = search;
-    if (status) params.status = status;
+    if (repoName) params.repo_name = repoName;
     return retryRequest({ method: 'GET', url: '/vulnerabilities', params });
   },
 

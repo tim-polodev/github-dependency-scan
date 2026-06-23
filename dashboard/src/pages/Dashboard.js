@@ -11,7 +11,7 @@ function Dashboard({ showNotification }) {
   return (
     <div className="dashboard-page">
       <h2>Dashboard Overview</h2>
-      
+
       <div className="dashboard-grid">
         {/* Summary Cards */}
         <div className="summary-cards">
@@ -47,7 +47,7 @@ function Dashboard({ showNotification }) {
 
         {/* Charts */}
         {summary && <SeverityPieChart data={summary} />}
-        {trends && <TrendChart data={trends} />}
+        {Array.isArray(trends) && trends.length > 0 && <TrendChart data={trends} />}
       </div>
     </div>
   );

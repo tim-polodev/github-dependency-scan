@@ -1,5 +1,11 @@
 import os
+from pathlib import Path
 from typing import List
+
+from dotenv import load_dotenv
+
+# Load .env from project root (parent of api/)
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 
 class Settings:

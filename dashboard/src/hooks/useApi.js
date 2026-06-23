@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import api from '../api/client';
 
 const CACHE_TTL = 5 * 60 * 1000; // 5 minutes in ms
@@ -28,15 +28,15 @@ export const useScans = (limit = 20, offset = 0, startDate = null, endDate = nul
   return { data, loading, error, refetch: fetchScans };
 };
 
-export const useVulnerabilities = (severity = null, limit = 50, offset = 0, search = null, status = null) => {
+export const useVulnerabilities = (severity = null, limit = 50, offset = 0, search = null, repoName = null) => {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
-  const [cache, setCache] = useState({});
+  const cacheRef = useRef({});
 
   const fetchVulnerabilities = useCallback(async () => {
-    const cacheKey = `${severity}|${limit}|${offset}|${search}|${status}`;
-    const cachedData = cache[cacheKey];
+    const cacheKey = `${severity}|${limit}|${offset}|${search}|${repoName}`;
+    const cachedData = cacheRef.current[cacheKey];
 
     if (cachedData && Date.now() - cachedData.timestamp < CACHE_TTL) {
       setData(cachedData.data);
@@ -46,18 +46,18 @@ export const useVulnerabilities = (severity = null, limit = 50, offset = 0, sear
     setLoading(true);
     setError(null);
     try {
-      const response = await api.getVulnerabilities(severity, limit, offset, search, status);
+      const response = await api.getVulnerabilities(severity, limit, offset, search, repoName);
       setData(response.data);
-      setCache({
-        ...cache,
+      cacheRef.current = {
+        ...cacheRef.current,
         [cacheKey]: { data: response.data, timestamp: Date.now() },
-      });
+      };
     } catch (err) {
       setError(err.message || 'Failed to fetch vulnerabilities');
     } finally {
       setLoading(false);
     }
-  }, [severity, limit, offset, search, status, cache]);
+  }, [severity, limit, offset, search, repoName]);
 
   useEffect(() => {
     fetchVulnerabilities();
@@ -70,11 +70,11 @@ export const useVulnerabilitySummary = () => {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
-  const [cache, setCache] = useState({});
+  const cacheRef = useRef({});
 
   const fetchSummary = useCallback(async () => {
     const cacheKey = 'vulnerability_summary';
-    const cachedData = cache[cacheKey];
+    const cachedData = cacheRef.current[cacheKey];
 
     if (cachedData && Date.now() - cachedData.timestamp < CACHE_TTL) {
       setData(cachedData.data);
@@ -86,15 +86,16 @@ export const useVulnerabilitySummary = () => {
     try {
       const response = await api.getVulnerabilitySummary();
       setData(response.data);
-      setCache({
+      cacheRef.current = {
+        ...cacheRef.current,
         [cacheKey]: { data: response.data, timestamp: Date.now() },
-      });
+      };
     } catch (err) {
       setError(err.message || 'Failed to fetch summary');
     } finally {
       setLoading(false);
     }
-  }, [cache]);
+  }, []);
 
   useEffect(() => {
     fetchSummary();
@@ -107,11 +108,11 @@ export const useTrends = (days = 30, startDate = null, endDate = null) => {
   const [data, setData] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
-  const [cache, setCache] = useState({});
+  const cacheRef = useRef({});
 
   const fetchTrends = useCallback(async () => {
     const cacheKey = `trends|${days}|${startDate}|${endDate}`;
-    const cachedData = cache[cacheKey];
+    const cachedData = cacheRef.current[cacheKey];
 
     if (cachedData && Date.now() - cachedData.timestamp < CACHE_TTL) {
       setData(cachedData.data);
@@ -123,16 +124,16 @@ export const useTrends = (days = 30, startDate = null, endDate = null) => {
     try {
       const response = await api.getTrends(days, startDate, endDate);
       setData(response.data);
-      setCache({
-        ...cache,
+      cacheRef.current = {
+        ...cacheRef.current,
         [cacheKey]: { data: response.data, timestamp: Date.now() },
-      });
+      };
     } catch (err) {
       setError(err.message || 'Failed to fetch trends');
     } finally {
       setLoading(false);
     }
-  }, [days, startDate, endDate, cache]);
+  }, [days, startDate, endDate]);
 
   useEffect(() => {
     fetchTrends();

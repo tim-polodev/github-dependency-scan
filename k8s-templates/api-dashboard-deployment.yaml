@@ -38,10 +38,14 @@ spec:
       labels:
         app: dependency-check-api-dashboard
     spec:
+      securityContext:
+        runAsNonRoot: true
       containers:
       - name: api
         image: dependency-check-api:latest
         imagePullPolicy: IfNotPresent
+        securityContext:
+          allowPrivilegeEscalation: false
         ports:
         - containerPort: 8000
           name: api
@@ -77,6 +81,8 @@ spec:
       - name: dashboard
         image: dependency-check-dashboard:latest
         imagePullPolicy: IfNotPresent
+        securityContext:
+          allowPrivilegeEscalation: false
         ports:
         - containerPort: 3000
           name: dashboard
