@@ -6,23 +6,38 @@ import subprocess
 from scanner.logging_setup import logger
 
 
-def run_cmd(cmd, cwd=None, check=True):
-    """Run a subprocess command, logging failures. Raises on non-zero exit if check=True."""
-    res = subprocess.run(
-        cmd,
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        check=False
-    )
+def run_cmd(cmd, cwd=None, check=True, capture=True):
+    """Run a subprocess command, optionally capturing output or streaming it live to console."""
+    if capture:
+        res = subprocess.run(
+            cmd,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False
+        )
+        stdout_str = res.stdout.strip() if res.stdout else ''
+        stderr_str = res.stderr.strip() if res.stderr else ''
+    else:
+        logger.info(f"Executing: {' '.join(cmd)}")
+        res = subprocess.run(
+            cmd,
+            cwd=cwd,
+            stdout=None,
+            stderr=None,
+            check=False
+        )
+        stdout_str = ""
+        stderr_str = ""
+
     if res.returncode != 0:
         logger.warning(
             f"Command failed: {' '.join(cmd)} (Exit Code: {res.returncode})\n"
-            f"Stdout: {res.stdout.strip() if res.stdout else ''}\n"
-            f"Stderr: {res.stderr.strip() if res.stderr else ''}"
+            f"Stdout: {stdout_str}\n"
+            f"Stderr: {stderr_str}"
         )
         if check:
-            raise subprocess.CalledProcessError(res.returncode, cmd, output=res.stdout, stderr=res.stderr)
+            raise subprocess.CalledProcessError(res.returncode, cmd, output=res.stdout if capture else "", stderr=res.stderr if capture else "")
     return res
 
 

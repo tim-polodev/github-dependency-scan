@@ -10,8 +10,6 @@ import subprocess
 from scanner.config import (
     PRESERVE_REPOS,
     DATA_DIR,
-    NVD_API_KEY,
-    NVD_API_ENDPOINT,
 )
 from scanner.github import get_auth_clone_url
 from scanner.logging_setup import logger
@@ -75,16 +73,13 @@ def scan_repository(repo):
             "--data", DATA_DIR,
             "--project", repo_name,
             "--failOnCVSS", "11",  # Prevents non-zero exit code due to CVSS score
+            "--noupdate",          # Run offline using the updated local database
             "--enableExperimental",
             "--disableKnownExploited"
         ]
-        if NVD_API_KEY:
-            cmd.extend(["--nvdApiKey", NVD_API_KEY])
-        if NVD_API_ENDPOINT:
-            cmd.extend(["--nvdApiEndpoint", NVD_API_ENDPOINT])
 
         # Run scan
-        run_cmd(cmd)
+        run_cmd(cmd, capture=False)
 
         report_file = os.path.join(report_dir, "dependency-check-report.json")
         if not os.path.exists(report_file):

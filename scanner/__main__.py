@@ -11,10 +11,12 @@ import sys
 import datetime
 
 from scanner.alerting import send_alert
+from scanner.config import DATA_DIR, NVD_API_KEY, NVD_API_ENDPOINT
 from scanner.github import fetch_repositories
 from scanner.logging_setup import logger
 from scanner.repository import scan_repository
 from scanner.storage import save_execution_logs
+from scanner.utils import run_cmd
 
 
 def main():
@@ -30,6 +32,28 @@ def main():
             logger.error(f"Initialization failure: {str(e)}")
             status = "FAILED"
             sys.exit(1)
+
+        # Run a single database update check at the start of the execution
+        logger.info("Updating local vulnerability database cache...")
+        update_cmd = [
+            "dependency-check.sh",
+            "--updateonly",
+            "--data", DATA_DIR
+        ]
+        if NVD_API_KEY:
+            update_cmd.extend(["--nvdApiKey", NVD_API_KEY])
+        if NVD_API_ENDPOINT:
+            update_cmd.extend(["--nvdApiEndpoint", NVD_API_ENDPOINT])
+
+        try:
+            run_cmd(update_cmd, capture=False)
+            logger.info("Database cache update completed successfully.")
+        except Exception as e:
+            logger.warning(
+                f"Database cache update failed: {str(e)}. "
+                "Attempting scanning run with existing cached data..."
+            )
+
 
         results = []
         for index, repo in enumerate(repos, 1):

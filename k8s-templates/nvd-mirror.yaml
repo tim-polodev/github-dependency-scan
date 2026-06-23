@@ -48,6 +48,8 @@ metadata:
   labels:
     app.kubernetes.io/name: dependency-check-nvd-mirror
 spec:
+  strategy:
+    type: Recreate
   replicas: 1
   selector:
     matchLabels:
@@ -60,7 +62,8 @@ spec:
     spec:
       initContainers:
         - name: volume-permissions
-          image: alpine
+          image: alpine:3.18
+          imagePullPolicy: IfNotPresent
           command: ["sh", "-c", "chmod 777 /usr/local/apache2/htdocs"]
           securityContext:
             runAsUser: 0
@@ -85,10 +88,10 @@ spec:
                   key: NVD_API_KEY
           resources:
             requests:
-              memory: "512Mi"
+              memory: "1Gi"
               cpu: "250m"
             limits:
-              memory: "1Gi"
+              memory: "2Gi"
               cpu: "1000m"
           volumeMounts:
             - name: mirror-data

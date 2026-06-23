@@ -43,7 +43,8 @@ spec:
 
       initContainers:
         - name: volume-permissions
-          image: alpine
+          image: alpine:3.18
+          imagePullPolicy: IfNotPresent
           command: ["sh", "-c", "chown -R 1000:1000 /data"]
           securityContext:
             runAsUser: 0

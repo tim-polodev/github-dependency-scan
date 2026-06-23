@@ -1,0 +1,119 @@
+########## Custom K8s Runtime Threat Detection Rules ##########
+#
+# These rules supplement the default falco_rules.yaml shipped with Falco.
+# They are loaded via --set-file falco.customRules.rules_file=k8s-templates/falco-rules.yaml
+# during helm install/upgrade.
+#
+# Alternatively, these same rules are embedded inline in falco-values.yaml
+# under falco.customRules.rules_file. Use one method — not both.
+
+# --- Host namespace access ---
+# Container running with host PID, IPC, or network namespace — prevents
+# process isolation and lets the container see/affect host processes.
+- rule: Container with host PID namespace
+  desc: A container is running with hostPID=true, breaking process isolation.
+  condition: container and proc.vpid=1 and evt.type=execve and container.host_pid=true
+  output: >
+    Container running with host PID namespace
+    (container=%container.name pod=%k8s.pod.name ns=%k8s.ns.name
+    image=%container.image.repository proc=%proc.name cmdline=%proc.cmdline)
+  priority: WARNING
+  tags: [container, host_namespace, k8s]
+
+- rule: Container with host IPC namespace
+  desc: A container is running with hostIPC=true.
+  condition: container and proc.vpid=1 and container.host_ipc=true
+  output: >
+    Container running with host IPC namespace
+    (container=%container.name pod=%k8s.pod.name ns=%k8s.ns.name
+    image=%container.image.repository)
+  priority: WARNING
+  tags: [container, host_namespace, k8s]
+
+- rule: Container with host network namespace
+  desc: A container is running with hostNetwork=true, bypassing network isolation.
+  condition: container and proc.vpid=1 and container.host_network=true
+  output: >
+    Container running with host network namespace
+    (container=%container.name pod=%k8s.pod.name ns=%k8s.ns.name
+    image=%container.image.repository)
+  priority: WARNING
+  tags: [container, host_namespace, k8s]
+
+# --- Shell spawned in container ---
+# Detects interactive shells (bash, sh, zsh) spawned inside containers.
+# Legitimate for debugging but worth monitoring for audit trail.
+- rule: Shell spawned in container
+  desc: A shell (bash/sh/zsh) was spawned inside a container — potential lateral movement or debugging activity.
+  condition: >
+    container and
+    proc.name in (bash, sh, zsh, dash) and
+    proc.cmdline contains "/bin/sh" or
+    proc.cmdline contains "/bin/bash" or
+    proc.cmdline contains "/bin/zsh" or
+    proc.cmdline contains "/bin/dash"
+  output: >
+    Shell spawned in container
+    (container=%container.name pod=%k8s.pod.name ns=%k8s.ns.name
+    proc=%proc.name cmdline=%proc.cmdline ppid=%proc.ppid)
+  priority: WARNING
+  tags: [container, shell, k8s]
+
+# --- Write below /etc/kubernetes/pki ---
+# K8s PKI directory holds cluster CA, API server certs, etcd certs.
+# Any write to this directory is suspicious.
+- rule: Write below Kubernetes PKI directory
+  desc: A file was written below /etc/kubernetes/pki — cluster certificates may be compromised.
+  condition: >
+    evt.type in (open, openat, creat) and
+    evt.is_open_write=true and
+    fd.name startswith /etc/kubernetes/pki and
+    container
+  output: >
+    Write below Kubernetes PKI directory
+    (file=%fd.name container=%container.name pod=%k8s.pod.name
+    ns=%k8s.ns.name proc=%proc.name)
+  priority: CRITICAL
+  tags: [filesystem, k8s, pki]
+
+# --- Kubeconfig access in container ---
+# Reading kubeconfig or service account tokens from unexpected locations.
+- rule: Read of kubeconfig or cluster certificate
+  desc: A process in a container attempted to read a kubeconfig file or cluster certificate.
+  condition: >
+    evt.type in (open, openat) and
+    (fd.name contains "kubeconfig" or fd.name startswith /etc/kubernetes/) and
+    container and
+    not proc.name in (kubelet, kube-apiserver, kube-controller, kube-scheduler, etcd)
+  output: >
+    Read of kubeconfig or cluster certificate in container
+    (file=%fd.name container=%container.name pod=%k8s.pod.name
+    ns=%k8s.ns.name proc=%proc.name)
+  priority: WARNING
+  tags: [filesystem, k8s, credential_access]
+
+# --- Privileged container launched ---
+- rule: Privileged container launched
+  desc: A container was started with privileged=true — full host access granted.
+  condition: container and proc.vpid=1 and container.privileged=true and evt.type=execve
+  output: >
+    Privileged container launched
+    (container=%container.name pod=%k8s.pod.name ns=%k8s.ns.name
+    image=%container.image.repository)
+  priority: WARNING
+  tags: [container, privileged, k8s]
+
+# --- Sensitive mount (docker socket) ---
+- rule: Docker socket mounted in container
+  desc: The Docker socket (/var/run/docker.sock) is mounted in a container — container escape risk.
+  condition: >
+    container and
+    (proc.name in (docker, dockerd, containerd) or
+     fd.name contains "/var/run/docker.sock") and
+    not container.image.repository startswith "docker"
+  output: >
+    Docker socket accessed in container
+    (container=%container.name pod=%k8s.pod.name ns=%k8s.ns.name
+    image=%container.image.repository)
+  priority: CRITICAL
+  tags: [container, docker_socket, container_escape, k8s]

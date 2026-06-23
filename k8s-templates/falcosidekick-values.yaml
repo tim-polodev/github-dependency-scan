@@ -1,0 +1,50 @@
+# Falcosidekick Helm values — forwards Falco events to AWS SNS
+# Chart: falcosecurity/falcosidekick (https://github.com/falcosecurity/charts)
+#
+# Install (after falco-sns-secret.yaml is applied):
+#   helm repo add falcosecurity https://falcosecurity.github.io/charts
+#   helm install falcosidekick falcosecurity/falcosidekick \
+#     --namespace falco --create-namespace \
+#     --values k8s/falcosidekick-values.yaml
+
+# --- AWS SNS Output ---
+config:
+  aws:
+    # SNS topic ARN — reuse existing DependencyCheckAlerts topic
+    sns:
+      topicarn: "<YOUR_AWS_SNS_TOPIC_ARN>"   # e.g. arn:aws:sns:us-east-1:123456789012:DependencyCheckAlerts
+    # AWS region
+    region: "us-east-1"
+    # Minimum priority to forward to SNS (warning = middle tier)
+    minimumpriority: "warning"
+
+# --- AWS Credentials via Environment Variables ---
+# Mounted from falco-sns-secret (applied separately via kubectl)
+extraEnv:
+  - name: AWS_ACCESS_KEY_ID
+    valueFrom:
+      secretKeyRef:
+        name: falco-sns-secret
+        key: AWS_ACCESS_KEY_ID
+  - name: AWS_SECRET_ACCESS_KEY
+    valueFrom:
+      secretKeyRef:
+        name: falco-sns-secret
+        key: AWS_SECRET_ACCESS_KEY
+
+# --- Web UI (optional, disable for minimal deployment) ---
+webui:
+  enabled: false
+
+# --- Resource limits ---
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 300m
+    memory: 256Mi
+
+# --- Custom labels ---
+customLabels:
+  app.kubernetes.io/part-of: falco-monitoring
