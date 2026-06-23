@@ -11,6 +11,7 @@ from scanner.config import (
     PRESERVE_REPOS,
     DATA_DIR,
     NVD_API_KEY,
+    NVD_API_ENDPOINT,
 )
 from scanner.github import get_auth_clone_url
 from scanner.logging_setup import logger
@@ -79,6 +80,8 @@ def scan_repository(repo):
         ]
         if NVD_API_KEY:
             cmd.extend(["--nvdApiKey", NVD_API_KEY])
+        if NVD_API_ENDPOINT:
+            cmd.extend(["--nvdApiEndpoint", NVD_API_ENDPOINT])
 
         # Run scan
         run_cmd(cmd)

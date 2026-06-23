@@ -23,6 +23,7 @@ def get_env_var(name, default=None, required=False):
 # ── GitHub ────────────────────────────────────────────────────────────────────
 GITHUB_TOKEN = get_env_var("GITHUB_TOKEN", required=True)
 NVD_API_KEY = get_env_var("NVD_API_KEY")
+NVD_API_ENDPOINT = get_env_var("NVD_API_ENDPOINT")
 GITHUB_USER = get_env_var("GITHUB_USER")
 GITHUB_ORG = get_env_var("GITHUB_ORG")
 # Comma-separated list e.g. "owner/repo1,owner/repo2"

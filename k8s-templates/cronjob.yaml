@@ -153,6 +153,12 @@ spec:
                     configMapKeyRef:
                       name: dependency-check-config
                       key: MONGO_LOGS_COLLECTION
+                - name: NVD_API_ENDPOINT
+                  valueFrom:
+                    configMapKeyRef:
+                      name: dependency-check-config
+                      key: NVD_API_ENDPOINT
+                      optional: true
                 
                 # Internal persistent data directory path
                 - name: DATA_DIR

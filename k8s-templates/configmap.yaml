@@ -26,3 +26,7 @@ data:
 
   # MongoDB collection for storing execution logs
   MONGO_LOGS_COLLECTION: "execution_logs"
+
+  # Custom NVD API endpoint pointing to the local cache mirror
+  NVD_API_ENDPOINT: "http://nvd-mirror.dependency-check.svc.cluster.local/cves/2.0"
+

@@ -1,0 +1,117 @@
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: dependency-check-nvd-mirror-cache-pv
+spec:
+  capacity:
+    storage: 5Gi
+  volumeMode: Filesystem
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  hostPath:
+    path: /data/dependency-check-nvd-mirror
+    type: DirectoryOrCreate
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - dell6500t
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: dependency-check-nvd-mirror-cache
+  namespace: dependency-check
+  labels:
+    app.kubernetes.io/name: dependency-check-nvd-mirror
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi
+  storageClassName: ""
+  volumeName: dependency-check-nvd-mirror-cache-pv
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nvd-mirror
+  namespace: dependency-check
+  labels:
+    app.kubernetes.io/name: dependency-check-nvd-mirror
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: nvd-mirror
+  template:
+    metadata:
+      labels:
+        app: nvd-mirror
+    spec:
+      securityContext:
+        runAsNonRoot: true
+      initContainers:
+        - name: volume-permissions
+          image: alpine
+          command: ["sh", "-c", "chmod 777 /usr/local/apache2/htdocs"]
+          securityContext:
+            runAsUser: 0
+            runAsNonRoot: false
+          volumeMounts:
+            - name: mirror-data
+              mountPath: /usr/local/apache2/htdocs
+      containers:
+        - name: nvd-mirror
+          image: jeremylong/open-vulnerability-data-mirror:v9.0.4
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+          ports:
+            - containerPort: 80
+              name: http
+          env:
+            - name: NVD_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: dependency-check-secrets
+                  key: NVD_API_KEY
+          resources:
+            requests:
+              memory: "512Mi"
+              cpu: "250m"
+            limits:
+              memory: "1Gi"
+              cpu: "1000m"
+          volumeMounts:
+            - name: mirror-data
+              mountPath: /usr/local/apache2/htdocs
+      volumes:
+        - name: mirror-data
+          persistentVolumeClaim:
+            claimName: dependency-check-nvd-mirror-cache
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nvd-mirror
+  namespace: dependency-check
+  labels:
+    app.kubernetes.io/name: dependency-check-nvd-mirror
+spec:
+  ports:
+    - port: 80
+      targetPort: 80
+      protocol: TCP
+      name: http
+  selector:
+    app: nvd-mirror
