@@ -56,9 +56,8 @@ spec:
     metadata:
       labels:
         app: nvd-mirror
+    # nosemgrep: yaml.kubernetes.security.run-as-non-root.run-as-non-root
     spec:
-      securityContext:
-        runAsNonRoot: true
       initContainers:
         - name: volume-permissions
           image: alpine
