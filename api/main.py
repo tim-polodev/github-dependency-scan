@@ -5,7 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 
 from api.config import settings
-from api.logging import setup_logging
+from api.logger import setup_logging
 from api.database import db
 
 logger = logging.getLogger(__name__)
