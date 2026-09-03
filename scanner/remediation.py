@@ -13,7 +13,7 @@ from scanner.config import (
     GITHUB_TOKEN,
     FIX_BREAKING_CHANGES,
 )
-from scanner.github import get_github_headers
+from scanner.github import find_open_auto_remediation_pr, get_github_headers
 from scanner.logging_setup import logger
 from scanner.utils import run_cmd
 
@@ -155,6 +155,16 @@ def remediate_and_create_pr(repo, temp_dir, report):
             logger.info(
                 f"[{repo_name}] No files were modified during remediation. "
                 f"Skipping branch push and PR creation."
+            )
+            return
+
+        # Check whether an auto-remediation PR already exists for this repo.
+        existing_pr = find_open_auto_remediation_pr(repo_name, default_branch)
+        if existing_pr:
+            logger.info(
+                f"[{repo_name}] An auto-remediation PR (#{existing_pr['number']}, "
+                f"{existing_pr['html_url']}) is still open/not merged. "
+                f"Skipping duplicate PR creation."
             )
             return
 

@@ -1,5 +1,5 @@
 """
-scanner.github — GitHub API integration: repository discovery and clone URL generation.
+scanner.github — GitHub API integration: repository discovery, clone URL generation, and PR lookups.
 """
 import requests
 
@@ -21,6 +21,39 @@ _GITHUB_HEADERS = {
 def get_github_headers():
     """Return the standard GitHub API request headers."""
     return _GITHUB_HEADERS
+
+
+def find_open_auto_remediation_pr(repo_name, base_branch):
+    """Return the first open pull request targeting base_branch whose head branch
+    was created by the auto-remediation flow, or None if none exists."""
+    headers = get_github_headers()
+    url = f"https://api.github.com/repos/{repo_name}/pulls"
+    params = {"state": "open", "base": base_branch, "per_page": 100, "page": 1}
+
+    while True:
+        try:
+            res = requests.get(url, headers=headers, params=params)
+        except Exception as e:
+            logger.warning(f"[{repo_name}] Failed to query open PRs: {str(e)}")
+            return None
+        if res.status_code != 200:
+            logger.warning(
+                f"[{repo_name}] Failed to list open PRs: {res.status_code} - {res.text}"
+            )
+            return None
+
+        page_prs = res.json()
+        if not page_prs:
+            break
+
+        for pr in page_prs:
+            head_ref = (pr.get("head") or {}).get("ref", "")
+            if head_ref.startswith("dependency-check/auto-remediations-"):
+                return pr
+
+        params["page"] += 1
+
+    return None
 
 
 def fetch_repositories():
