@@ -8,6 +8,9 @@ from scanner.config import (
     GITHUB_USER,
     GITHUB_ORG,
     GITHUB_REPOS,
+    SKIP_ARCHIVED_REPOS,
+    SKIP_FORKED_REPOS,
+    HTTP_TIMEOUT_SECONDS,
 )
 from scanner.logging_setup import logger
 
@@ -32,7 +35,12 @@ def find_open_auto_remediation_pr(repo_name, base_branch):
 
     while True:
         try:
-            res = requests.get(url, headers=headers, params=params)
+            res = requests.get(
+                url,
+                headers=headers,
+                params=params,
+                timeout=HTTP_TIMEOUT_SECONDS,
+            )
         except Exception as e:
             logger.warning(f"[{repo_name}] Failed to query open PRs: {str(e)}")
             return None
@@ -66,7 +74,7 @@ def fetch_repositories():
         repos = []
         for repo_name in repos_list:
             url = f"https://api.github.com/repos/{repo_name}"
-            res = requests.get(url, headers=headers)
+            res = requests.get(url, headers=headers, timeout=HTTP_TIMEOUT_SECONDS)
             if res.status_code == 200:
                 repos.append(res.json())
             else:
@@ -86,7 +94,7 @@ def fetch_repositories():
 
     params = {"per_page": 100, "page": 1, "type": "all"}
     while True:
-        res = requests.get(url, headers=headers, params=params)
+        res = requests.get(url, headers=headers, params=params, timeout=HTTP_TIMEOUT_SECONDS)
         if res.status_code != 200:
             logger.error(f"GitHub API Error: {res.status_code} - {res.text}")
             raise Exception("Failed to list GitHub repositories")
@@ -97,8 +105,24 @@ def fetch_repositories():
         repos.extend(page_repos)
         params["page"] += 1
 
-    logger.info(f"Discovered {len(repos)} repositories to process")
-    return repos
+    filtered = []
+    skipped_archived = 0
+    skipped_forked = 0
+    for repo in repos:
+        if SKIP_ARCHIVED_REPOS and repo.get("archived"):
+            skipped_archived += 1
+            continue
+        if SKIP_FORKED_REPOS and repo.get("fork"):
+            skipped_forked += 1
+            continue
+        filtered.append(repo)
+
+    if skipped_archived or skipped_forked:
+        logger.info(
+            f"Skipped {skipped_archived} archived and {skipped_forked} forked repositories."
+        )
+    logger.info(f"Discovered {len(filtered)} repositories to process")
+    return filtered
 
 
 def get_auth_clone_url(repo):

@@ -11,8 +11,30 @@ from scanner.config import (
     MONGO_DB,
     MONGO_COLLECTION,
     MONGO_LOGS_COLLECTION,
+    MAX_LOG_BUFFER_CHARS,
 )
-from scanner.logging_setup import logger, log_buffer
+from scanner.logging_setup import logger, get_bounded_logs
+
+_mongo_client = None
+
+
+def _get_mongo_client():
+    """Return a lazily initialized shared MongoClient instance."""
+    global _mongo_client
+    if _mongo_client is None:
+        _mongo_client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
+    return _mongo_client
+
+
+def close_mongo_client():
+    """Close the shared MongoClient if it was initialized."""
+    global _mongo_client
+    if _mongo_client is not None:
+        try:
+            _mongo_client.close()
+        except Exception:
+            pass
+        _mongo_client = None
 
 
 def save_to_mongodb(result):
@@ -21,20 +43,18 @@ def save_to_mongodb(result):
         return
 
     try:
-        client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
+        client = _get_mongo_client()
         db = client[MONGO_DB]
         collection = db[MONGO_COLLECTION]
 
-        # Prepare document
         doc = {
             "repo_name": result["repo_name"],
-            "timestamp": datetime.datetime.utcnow().isoformat() + "Z",
+            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
             "total_vulnerabilities": len(result["findings"]),
             "severity_breakdown": result["severity_breakdown"],
             "findings": result["findings"]
         }
 
-        # Insert report
         collection.insert_one(doc)
         logger.info(f"Scan report for {result['repo_name']} successfully saved to MongoDB.")
     except Exception as e:
@@ -42,25 +62,24 @@ def save_to_mongodb(result):
 
 
 def save_execution_logs(start_time, status):
-    """Save execution logs to MongoDB if MONGO_URI is configured."""
+    """Save bounded execution logs to MongoDB if MONGO_URI is configured."""
     if not MONGO_URI:
         return
 
     try:
-        client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
+        client = _get_mongo_client()
         db = client[MONGO_DB]
         collection = db[MONGO_LOGS_COLLECTION]
 
-        # Prepare document
+        now = datetime.datetime.now(datetime.timezone.utc)
         doc = {
-            "job_id": f"job_{datetime.datetime.utcnow().strftime('%Y%m%d_%H%M%S')}",
+            "job_id": f"job_{now.strftime('%Y%m%d_%H%M%S')}",
             "start_time": start_time,
-            "end_time": datetime.datetime.utcnow().isoformat() + "Z",
+            "end_time": now.isoformat().replace("+00:00", "Z"),
             "status": status,
-            "logs": log_buffer.getvalue()
+            "logs": get_bounded_logs(MAX_LOG_BUFFER_CHARS),
         }
 
-        # Insert logs
         collection.insert_one(doc)
         print(f"Execution logs successfully saved to MongoDB (Collection: {MONGO_LOGS_COLLECTION}).")
     except Exception as e:

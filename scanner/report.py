@@ -1,19 +1,38 @@
 """
-scanner.report — Parse OWASP Dependency-Check JSON reports into structured findings.
+scanner.report — Parse Trivy FS JSON reports into structured findings.
 """
 from scanner.config import SEVERITY_THRESHOLD
 from scanner.logging_setup import logger
 from scanner.utils import get_severity_weight
 
 
+def _extract_cvss_v3(vuln):
+    """Extract CVSS v3 base score as float, preferring nvd then ghsa."""
+    cvss = vuln.get("CVSS") or {}
+    for preferred in ("nvd", "ghsa"):
+        source = cvss.get(preferred) or {}
+        if source.get("V3Score") is not None:
+            try:
+                return float(source["V3Score"])
+            except (TypeError, ValueError):
+                pass
+    for source in cvss.values():
+        if isinstance(source, dict) and source.get("V3Score") is not None:
+            try:
+                return float(source["V3Score"])
+            except (TypeError, ValueError):
+                pass
+    return 0.0
+
+
 def parse_report(repo_name, report_data):
-    """Parse JSON report and extract vulnerabilities above severity threshold."""
+    """Parse Trivy JSON report and extract vulnerabilities above severity threshold."""
     findings = []
-    dependencies = report_data.get("dependencies", [])
+    seen = set()
+    results = (report_data or {}).get("Results") or []
 
     threshold_weight = get_severity_weight(SEVERITY_THRESHOLD)
 
-    # Initialize breakdown
     severity_breakdown = {
         "CRITICAL": 0,
         "HIGH": 0,
@@ -23,21 +42,45 @@ def parse_report(repo_name, report_data):
         "UNSPECIFIED": 0
     }
 
-    for dep in dependencies:
-        vulnerabilities = dep.get("vulnerabilities", [])
-        for vuln in vulnerabilities:
-            severity = vuln.get("severity", "UNSPECIFIED").upper()
+    for result in results:
+        target = result.get("Target") or ""
+        for vuln in result.get("Vulnerabilities") or []:
+            raw_sev = (vuln.get("Severity") or "UNSPECIFIED").upper()
+            severity = "UNSPECIFIED" if raw_sev == "UNKNOWN" else raw_sev
             vuln_weight = get_severity_weight(severity)
 
-            if vuln_weight >= threshold_weight:
-                severity_breakdown[severity] = severity_breakdown.get(severity, 0) + 1
-                findings.append({
-                    "cve": vuln.get("name"),
-                    "dependency": dep.get("fileName"),
-                    "severity": severity,
-                    "cvssv3_score": vuln.get("cvssv3", {}).get("baseScore", "N/A"),
-                    "description": vuln.get("description", "No description available.")[:250] + "..."
-                })
+            if vuln_weight < threshold_weight:
+                continue
+
+            cve = vuln.get("VulnerabilityID") or ""
+            pkg_name = vuln.get("PkgName") or ""
+            installed = vuln.get("InstalledVersion") or ""
+
+            if pkg_name and installed:
+                dep_label = f"{pkg_name}@{installed}"
+            else:
+                dep_label = pkg_name or installed or target
+            if target and dep_label != target:
+                dependency = f"{dep_label} ({target})"
+            else:
+                dependency = dep_label
+
+            dedup_key = (cve, dependency)
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+
+            raw_desc = vuln.get("Description") or vuln.get("Title") or "No description available."
+            description = raw_desc[:250] + "..." if len(raw_desc) > 250 else raw_desc
+
+            severity_breakdown[severity] = severity_breakdown.get(severity, 0) + 1
+            findings.append({
+                "cve": cve,
+                "dependency": dependency,
+                "severity": severity,
+                "cvssv3_score": _extract_cvss_v3(vuln),
+                "description": description,
+            })
 
     logger.info(
         f"Scan complete for {repo_name}. "

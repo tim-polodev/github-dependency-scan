@@ -22,16 +22,22 @@ def get_env_var(name, default=None, required=False):
 
 # ── GitHub ────────────────────────────────────────────────────────────────────
 GITHUB_TOKEN = get_env_var("GITHUB_TOKEN", required=True)
-NVD_API_KEY = get_env_var("NVD_API_KEY")
-NVD_API_ENDPOINT = get_env_var("NVD_API_ENDPOINT")
 GITHUB_USER = get_env_var("GITHUB_USER")
 GITHUB_ORG = get_env_var("GITHUB_ORG")
 # Comma-separated list e.g. "owner/repo1,owner/repo2"
 GITHUB_REPOS = get_env_var("GITHUB_REPOS")
+SKIP_ARCHIVED_REPOS = get_env_var("SKIP_ARCHIVED_REPOS", "true").lower() == "true"
+SKIP_FORKED_REPOS = get_env_var("SKIP_FORKED_REPOS", "true").lower() == "true"
 
 # ── Scanning ──────────────────────────────────────────────────────────────────
 SEVERITY_THRESHOLD = get_env_var("SEVERITY_THRESHOLD", "HIGH").upper()
 DATA_DIR = get_env_var("DATA_DIR", "/data")
+TRIVY_CACHE_DIR = get_env_var("TRIVY_CACHE_DIR", os.path.join(DATA_DIR, "trivy-cache"))
+
+# ── Timeouts & Log Limits ─────────────────────────────────────────────────────
+CMD_TIMEOUT_SECONDS = int(get_env_var("CMD_TIMEOUT_SECONDS", "600"))
+HTTP_TIMEOUT_SECONDS = int(get_env_var("HTTP_TIMEOUT_SECONDS", "30"))
+MAX_LOG_BUFFER_CHARS = int(get_env_var("MAX_LOG_BUFFER_CHARS", "1048576"))
 
 # ── AWS ───────────────────────────────────────────────────────────────────────
 AWS_REGION = get_env_var("AWS_REGION", "us-east-1")

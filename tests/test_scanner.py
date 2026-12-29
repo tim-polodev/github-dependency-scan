@@ -1,0 +1,233 @@
+import os
+import subprocess
+from unittest.mock import MagicMock
+
+import pytest
+
+# Ensure scanner.config can import without real credentials
+os.environ.setdefault("GITHUB_TOKEN", "ghp_test_token_1234567890")
+os.environ.setdefault("AWS_SNS_TOPIC_ARN", "arn:aws:sns:us-east-1:123456789012:test")
+
+from scanner import github, logging_setup, remediation, report, utils
+
+
+def test_parse_report_trivy_filters_dedups_and_extracts_cvss():
+    raw = {
+        "Results": [
+            {
+                "Target": "package-lock.json",
+                "Vulnerabilities": [
+                    {
+                        "VulnerabilityID": "CVE-2024-0001",
+                        "PkgName": "lodash",
+                        "InstalledVersion": "4.17.20",
+                        "Severity": "CRITICAL",
+                        "Description": "A" * 300,
+                        "CVSS": {
+                            "ghsa": {"V3Score": 8.1},
+                            "nvd": {"V3Score": 9.8},
+                        },
+                    },
+                    # Duplicate entry should be ignored
+                    {
+                        "VulnerabilityID": "CVE-2024-0001",
+                        "PkgName": "lodash",
+                        "InstalledVersion": "4.17.20",
+                        "Severity": "CRITICAL",
+                        "Description": "Duplicate",
+                        "CVSS": {"nvd": {"V3Score": 9.8}},
+                    },
+                    {
+                        "VulnerabilityID": "CVE-2024-0002",
+                        "PkgName": "requests",
+                        "InstalledVersion": "2.25.0",
+                        "Severity": "HIGH",
+                        "Title": "Short title fallback",
+                        "CVSS": {"ghsa": {"V3Score": 7.5}},
+                    },
+                    # Below default HIGH threshold
+                    {
+                        "VulnerabilityID": "CVE-2024-0003",
+                        "PkgName": "minor-pkg",
+                        "InstalledVersion": "1.0.0",
+                        "Severity": "LOW",
+                        "Description": "Should be filtered out",
+                    },
+                    # UNKNOWN maps to UNSPECIFIED (filtered out under HIGH)
+                    {
+                        "VulnerabilityID": "CVE-2024-0004",
+                        "PkgName": "mystery",
+                        "InstalledVersion": "0.1.0",
+                        "Severity": "UNKNOWN",
+                        "Description": "Unknown severity",
+                    },
+                ],
+            }
+        ]
+    }
+
+    parsed = report.parse_report("owner/repo", raw)
+    assert parsed["repo_name"] == "owner/repo"
+    assert len(parsed["findings"]) == 2
+    assert parsed["severity_breakdown"]["CRITICAL"] == 1
+    assert parsed["severity_breakdown"]["HIGH"] == 1
+    assert parsed["severity_breakdown"]["LOW"] == 0
+
+    first = parsed["findings"][0]
+    assert first["cve"] == "CVE-2024-0001"
+    assert first["dependency"] == "lodash@4.17.20 (package-lock.json)"
+    assert first["cvssv3_score"] == 9.8
+    assert first["description"].endswith("...")
+    assert len(first["description"]) == 253
+
+    second = parsed["findings"][1]
+    assert second["cve"] == "CVE-2024-0002"
+    assert second["cvssv3_score"] == 7.5
+    assert second["description"] == "Short title fallback"
+
+
+def test_parse_report_empty_and_unknown_under_low_threshold(monkeypatch):
+    assert report.parse_report("owner/empty", {})["findings"] == []
+    monkeypatch.setattr(report, "SEVERITY_THRESHOLD", "INFO")
+    parsed = report.parse_report(
+        "owner/repo",
+        {
+            "Results": [
+                {
+                    "Target": "requirements.txt",
+                    "Vulnerabilities": [
+                        {
+                            "VulnerabilityID": "CVE-2024-9999",
+                            "PkgName": "pkg",
+                            "InstalledVersion": "1.2.3",
+                            "Severity": "UNKNOWN",
+                        }
+                    ],
+                }
+            ]
+        },
+    )
+    assert parsed["severity_breakdown"]["UNSPECIFIED"] == 1
+    assert parsed["findings"][0]["severity"] == "UNSPECIFIED"
+    assert parsed["findings"][0]["cvssv3_score"] == 0.0
+
+
+def test_redact_secrets_masks_tokens_and_flags(monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_super_secret_abc")
+    sample = (
+        "git clone https://x-access-token:ghp_super_secret_abc@github.com/org/repo.git "
+        "--nvdApiKey secret123 --token tok456"
+    )
+    masked = utils.redact_secrets(sample)
+    assert "ghp_super_secret_abc" not in masked
+    assert "secret123" not in masked
+    assert "tok456" not in masked
+    assert "x-access-token:***" in masked
+    assert "--nvdApiKey ***" in masked
+    assert "--token ***" in masked
+
+
+def test_run_cmd_timeout_handling(monkeypatch):
+    def fake_timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=args[0], timeout=kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", fake_timeout)
+
+    res = utils.run_cmd(["sleep", "999"], check=False, timeout=1)
+    assert res.returncode == 124
+    assert "timed out" in res.stderr.lower()
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        utils.run_cmd(["sleep", "999"], check=True, timeout=1)
+
+
+def test_validate_node_version_rejects_injection():
+    assert remediation.validate_node_version("20") is True
+    assert remediation.validate_node_version("v20.11.1") is True
+    assert remediation.validate_node_version("18.19") is True
+    assert remediation.validate_node_version("20; rm -rf /") is False
+    assert remediation.validate_node_version("$(whoami)") is False
+    assert remediation.validate_node_version("20 && id") is False
+    assert remediation.validate_node_version("") is False
+
+
+def test_filter_remediation_files_allows_only_dependency_files():
+    porcelain = "\n".join(
+        [
+            " M requirements.txt",
+            " M frontend/package-lock.json",
+            " M frontend/package.json",
+            "?? random_debug.log",
+            " M src/app.py",
+            " M apps/web/pnpm-lock.yaml",
+            "R  old.txt -> requirements-prod.txt",
+        ]
+    )
+    allowed = remediation.filter_remediation_files(porcelain)
+    assert allowed == [
+        "requirements.txt",
+        "frontend/package-lock.json",
+        "frontend/package.json",
+        "apps/web/pnpm-lock.yaml",
+        "requirements-prod.txt",
+    ]
+
+
+def test_remediate_short_circuits_when_pr_exists(monkeypatch, tmp_path):
+    (tmp_path / "requirements.txt").write_text("requests==2.25.0\n")
+    (tmp_path / "package.json").write_text('{"name":"demo"}\n')
+
+    run_cmd_mock = MagicMock()
+    monkeypatch.setattr(remediation, "run_cmd", run_cmd_mock)
+    monkeypatch.setattr(
+        remediation,
+        "find_open_auto_remediation_pr",
+        lambda repo_name, base_branch: {"number": 42, "html_url": "https://github.com/o/r/pull/42"},
+    )
+
+    remediation.remediate_and_create_pr(
+        {"full_name": "owner/repo", "default_branch": "main"},
+        str(tmp_path),
+        {"findings": []},
+    )
+    run_cmd_mock.assert_not_called()
+
+
+def test_fetch_repositories_skips_archived_and_forked(monkeypatch):
+    pages = [
+        [
+            {"full_name": "u/active", "archived": False, "fork": False},
+            {"full_name": "u/old", "archived": True, "fork": False},
+            {"full_name": "u/forked", "archived": False, "fork": True},
+        ],
+        [],
+    ]
+    call_idx = {"i": 0}
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        assert timeout is not None
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = pages[call_idx["i"]]
+        call_idx["i"] += 1
+        return resp
+
+    monkeypatch.setattr(github, "GITHUB_REPOS", "")
+    monkeypatch.setattr(github, "GITHUB_ORG", "")
+    monkeypatch.setattr(github, "GITHUB_USER", "u")
+    monkeypatch.setattr(github, "SKIP_ARCHIVED_REPOS", True)
+    monkeypatch.setattr(github, "SKIP_FORKED_REPOS", True)
+    monkeypatch.setattr(github.requests, "get", fake_get)
+
+    repos = github.fetch_repositories()
+    assert [r["full_name"] for r in repos] == ["u/active"]
+
+
+def test_get_bounded_logs_truncates_and_keeps_tail():
+    logging_setup.log_buffer.truncate(0)
+    logging_setup.log_buffer.seek(0)
+    logging_setup.log_buffer.write("HEAD-" * 100 + "TAIL_END")
+    bounded = logging_setup.get_bounded_logs(max_chars=120)
+    assert len(bounded) <= 120
+    assert "truncated" in bounded
+    assert bounded.endswith("TAIL_END")

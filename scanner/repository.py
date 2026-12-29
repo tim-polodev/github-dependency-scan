@@ -1,5 +1,5 @@
 """
-scanner.repository — Repository cloning, updating, and OWASP Dependency-Check invocation.
+scanner.repository — Repository cloning, updating, and Trivy FS invocation.
 """
 import os
 import json
@@ -10,6 +10,8 @@ import subprocess
 from scanner.config import (
     PRESERVE_REPOS,
     DATA_DIR,
+    TRIVY_CACHE_DIR,
+    CMD_TIMEOUT_SECONDS,
 )
 from scanner.github import get_auth_clone_url
 from scanner.logging_setup import logger
@@ -18,9 +20,11 @@ from scanner.report import parse_report
 from scanner.storage import save_to_mongodb
 from scanner.utils import run_cmd
 
+_GIT_TIMEOUT_SECONDS = 120
+
 
 def scan_repository(repo):
-    """Clone, scan, and parse results of a repository."""
+    """Clone, scan with Trivy FS, and parse results of a repository."""
     repo_name = repo['full_name']
     clone_url = get_auth_clone_url(repo)
 
@@ -40,15 +44,19 @@ def scan_repository(repo):
         if PRESERVE_REPOS and repo_dir_exists:
             logger.info(f"Using preserved repository directory for {repo_name}. Updating...")
             try:
-                # Clean up any local changes/untracked files from previous runs
-                run_cmd(["git", "reset", "--hard"], cwd=temp_dir)
-                run_cmd(["git", "clean", "-fdx"], cwd=temp_dir)
-                # Checkout default branch
-                run_cmd(["git", "checkout", default_branch], cwd=temp_dir)
-                # Fetch latest commits
-                run_cmd(["git", "fetch", "origin", default_branch, "--depth", "1"], cwd=temp_dir)
-                # Reset to latest remote commit
-                run_cmd(["git", "reset", "--hard", f"origin/{default_branch}"], cwd=temp_dir)
+                run_cmd(["git", "reset", "--hard"], cwd=temp_dir, timeout=_GIT_TIMEOUT_SECONDS)
+                run_cmd(["git", "clean", "-fdx"], cwd=temp_dir, timeout=_GIT_TIMEOUT_SECONDS)
+                run_cmd(["git", "checkout", default_branch], cwd=temp_dir, timeout=_GIT_TIMEOUT_SECONDS)
+                run_cmd(
+                    ["git", "fetch", "origin", default_branch, "--depth", "1"],
+                    cwd=temp_dir,
+                    timeout=_GIT_TIMEOUT_SECONDS,
+                )
+                run_cmd(
+                    ["git", "reset", "--hard", f"origin/{default_branch}"],
+                    cwd=temp_dir,
+                    timeout=_GIT_TIMEOUT_SECONDS,
+                )
             except Exception as e:
                 logger.warning(
                     f"Failed to update preserved repository for {repo_name}: {str(e)}. Re-cloning..."
@@ -60,28 +68,28 @@ def scan_repository(repo):
             logger.info(f"Cloning {repo_name}...")
             if PRESERVE_REPOS:
                 os.makedirs(os.path.dirname(temp_dir), exist_ok=True)
-            # Shallow clone to minimize disk and network usage
-            run_cmd(["git", "clone", "--depth", "1", clone_url, temp_dir])
+            run_cmd(
+                ["git", "clone", "--depth", "1", clone_url, temp_dir],
+                timeout=_GIT_TIMEOUT_SECONDS,
+            )
 
-        logger.info(f"Running Dependency-Check on {repo_name}...")
-        # Path to dependency-check CLI (we expect it in PATH, installed in docker image)
+        logger.info(f"Running Trivy FS scan on {repo_name}...")
+        report_file = os.path.join(report_dir, "trivy-report.json")
         cmd = [
-            "dependency-check.sh",
-            "--scan", temp_dir,
-            "--format", "JSON",
-            "--out", report_dir,
-            "--data", DATA_DIR,
-            "--project", repo_name,
-            "--failOnCVSS", "11",  # Prevents non-zero exit code due to CVSS score
-            "--noupdate",          # Run offline using the updated local database
-            "--enableExperimental",
-            "--disableKnownExploited"
+            "trivy", "fs",
+            "--scanners", "vuln",
+            "--format", "json",
+            "--output", report_file,
+            "--cache-dir", TRIVY_CACHE_DIR,
+            "--skip-db-update",
+            "--quiet",
+            "--skip-dirs", "node_modules,.venv,venv,dist,build,.git,.scanner_venv",
+            "--skip-files", "*.tar,*.tar.gz,*.tgz,*.zip",
+            temp_dir,
         ]
 
-        # Run scan
-        run_cmd(cmd, capture=False)
+        run_cmd(cmd, capture=False, timeout=CMD_TIMEOUT_SECONDS)
 
-        report_file = os.path.join(report_dir, "dependency-check-report.json")
         if not os.path.exists(report_file):
             logger.warning(f"No report file generated for {repo_name}")
             return None
@@ -92,7 +100,6 @@ def scan_repository(repo):
         report = parse_report(repo_name, report_data)
         if report:
             save_to_mongodb(report)
-            # Check for HIGH/CRITICAL issues to trigger auto-remediation
             has_high_or_critical = any(
                 f.get("severity") in ["HIGH", "CRITICAL"] for f in report.get("findings", [])
             )
@@ -101,6 +108,9 @@ def scan_repository(repo):
                 remediate_and_create_pr(repo, temp_dir, report)
         return report
 
+    except subprocess.TimeoutExpired:
+        logger.error(f"Scan timed out for {repo_name}")
+        return None
     except subprocess.CalledProcessError as e:
         logger.error(f"Command failure during scan of {repo_name}: {str(e)}")
         return None
@@ -108,7 +118,6 @@ def scan_repository(repo):
         logger.error(f"Unexpected error scanning {repo_name}: {str(e)}")
         return None
     finally:
-        # Cleanup temp dirs
         if is_temp_repo:
             shutil.rmtree(temp_dir, ignore_errors=True)
         shutil.rmtree(report_dir, ignore_errors=True)

@@ -1,29 +1,30 @@
 """
 scanner.__main__ — Entrypoint for ``python -m scanner``.
 
-Orchestrates the full daily dependency-scan run:
+Orchestrates the full daily dependency-scan run using Trivy:
   1. Fetch repositories
-  2. Scan each repository
-  3. Send SNS alert if vulnerabilities found
-  4. Persist execution logs to MongoDB
+  2. Update local Trivy vulnerability database once
+  3. Scan each repository
+  4. Send SNS alert if vulnerabilities found
+  5. Persist execution logs to MongoDB
 """
 import sys
 import datetime
 
 from scanner.alerting import send_alert
-from scanner.config import DATA_DIR, NVD_API_KEY, NVD_API_ENDPOINT
+from scanner.config import TRIVY_CACHE_DIR
 from scanner.github import fetch_repositories
 from scanner.logging_setup import logger
 from scanner.repository import scan_repository
-from scanner.storage import save_execution_logs
+from scanner.storage import save_execution_logs, close_mongo_client
 from scanner.utils import run_cmd
 
 
 def main():
-    start_time = datetime.datetime.utcnow().isoformat() + "Z"
+    start_time = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
     status = "SUCCESS"
 
-    logger.info("Starting Daily OWASP Dependency-Check scan...")
+    logger.info("Starting Daily Trivy Dependency Scan...")
 
     try:
         try:
@@ -33,27 +34,21 @@ def main():
             status = "FAILED"
             sys.exit(1)
 
-        # Run a single database update check at the start of the execution
-        logger.info("Updating local vulnerability database cache...")
+        # Download the Trivy vulnerability DB once per run
+        logger.info("Updating local Trivy vulnerability database cache...")
         update_cmd = [
-            "dependency-check.sh",
-            "--updateonly",
-            "--data", DATA_DIR
+            "trivy", "fs",
+            "--download-db-only",
+            "--cache-dir", TRIVY_CACHE_DIR,
         ]
-        if NVD_API_KEY:
-            update_cmd.extend(["--nvdApiKey", NVD_API_KEY])
-        if NVD_API_ENDPOINT:
-            update_cmd.extend(["--nvdApiEndpoint", NVD_API_ENDPOINT])
-
         try:
-            run_cmd(update_cmd, capture=False)
-            logger.info("Database cache update completed successfully.")
+            run_cmd(update_cmd, capture=False, timeout=300)
+            logger.info("Trivy database cache update completed successfully.")
         except Exception as e:
             logger.warning(
-                f"Database cache update failed: {str(e)}. "
+                f"Trivy database cache update failed: {str(e)}. "
                 "Attempting scanning run with existing cached data..."
             )
-
 
         results = []
         for index, repo in enumerate(repos, 1):
@@ -74,6 +69,7 @@ def main():
         raise
     finally:
         save_execution_logs(start_time, status)
+        close_mongo_client()
 
 
 if __name__ == "__main__":

@@ -10,11 +10,15 @@ data:
   GITHUB_USER: "<YOUR_GITHUB_USER>" # e.g. tim-polodev
   GITHUB_ORG: ""                     # Optional: Organization name to scan
   GITHUB_REPOS: ""                   # Optional: Comma-separated list of repos (e.g. owner/repo1,owner/repo2)
-  
+
+  # Skip archived and forked repositories during user/org discovery
+  SKIP_ARCHIVED_REPOS: "true"
+  SKIP_FORKED_REPOS: "true"
+
   # AWS configuration for SNS alerts
   AWS_REGION: "us-east-1"
   AWS_SNS_TOPIC_ARN: "<YOUR_AWS_SNS_TOPIC_ARN>" # e.g. arn:aws:sns:us-east-1:123456789012:MyTopic
-  
+
   # Whether to preserve and reuse cloned repository directories in the persistent volume
   PRESERVE_REPOS: "true"
 
@@ -26,7 +30,3 @@ data:
 
   # MongoDB collection for storing execution logs
   MONGO_LOGS_COLLECTION: "execution_logs"
-
-  # Custom NVD API endpoint pointing to the local cache mirror
-  NVD_API_ENDPOINT: "http://nvd-mirror.dependency-check.svc.cluster.local/cves/2.0"
-

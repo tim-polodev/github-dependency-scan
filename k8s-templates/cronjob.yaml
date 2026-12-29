@@ -9,10 +9,14 @@ spec:
   # Run daily at 2:00 AM
   schedule: "0 2 * * *"
   concurrencyPolicy: Forbid
-  successfulJobsHistoryLimit: 3
-  failedJobsHistoryLimit: 5
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 2
   jobTemplate:
     spec:
+      activeDeadlineSeconds: 3600
+      backoffLimit: 1
+      ttlSecondsAfterFinished: 86400
       template:
         metadata:
           labels:
@@ -31,13 +35,12 @@ spec:
               - cluster.local
             options:
               - name: ndots
-                value: "5"
+                value: "2"
               - name: timeout
                 value: "2"
               - name: attempts
                 value: "3"
 
-          # Set the group ID to allow writing to the mounted PVC volume
           securityContext:
             fsGroup: 1000
             runAsUser: 1000
@@ -50,10 +53,21 @@ spec:
             - name: volume-permissions
               image: alpine:3.18
               imagePullPolicy: IfNotPresent
-              command: ["sh", "-c", "chown -R 1000:1000 /data"]
+              command:
+                - sh
+                - -c
+                - '[ "$(stat -c %u /data)" = "1000" ] || chown -R 1000:1000 /data'
               securityContext:
                 runAsUser: 0
                 runAsNonRoot: false
+                allowPrivilegeEscalation: false
+              resources:
+                requests:
+                  memory: "32Mi"
+                  cpu: "50m"
+                limits:
+                  memory: "64Mi"
+                  cpu: "200m"
               volumeMounts:
                 - name: nvd-database-cache
                   mountPath: /data
@@ -63,21 +77,21 @@ spec:
               # Image location in the local or remote cluster registry
               image: <YOUR_REGISTRY_IMAGE_PATH> # e.g. 192.168.1.6:5000/dependency-scanner:latest
               imagePullPolicy: Always
-              
+
               securityContext:
                 allowPrivilegeEscalation: false
-                readOnlyRootFilesystem: false # Needs write access to /app (temp files) and /data
+                readOnlyRootFilesystem: false
                 capabilities:
                   drop:
-                     - ALL
+                    - ALL
 
               resources:
                 requests:
-                  memory: "1.5Gi"
-                  cpu: "500m"
+                  memory: "256Mi"
+                  cpu: "200m"
                 limits:
-                  memory: "3Gi"
-                  cpu: "2000m"
+                  memory: "768Mi"
+                  cpu: "1000m"
 
               env:
                 # Sensitive values from Secret
@@ -86,11 +100,6 @@ spec:
                     secretKeyRef:
                       name: dependency-check-secrets
                       key: GITHUB_TOKEN
-                - name: NVD_API_KEY
-                  valueFrom:
-                    secretKeyRef:
-                      name: dependency-check-secrets
-                      key: NVD_API_KEY
                 - name: AWS_ACCESS_KEY_ID
                   valueFrom:
                     secretKeyRef:
@@ -124,6 +133,18 @@ spec:
                     configMapKeyRef:
                       name: dependency-check-config
                       key: GITHUB_REPOS
+                - name: SKIP_ARCHIVED_REPOS
+                  valueFrom:
+                    configMapKeyRef:
+                      name: dependency-check-config
+                      key: SKIP_ARCHIVED_REPOS
+                      optional: true
+                - name: SKIP_FORKED_REPOS
+                  valueFrom:
+                    configMapKeyRef:
+                      name: dependency-check-config
+                      key: SKIP_FORKED_REPOS
+                      optional: true
                 - name: SEVERITY_THRESHOLD
                   valueFrom:
                     configMapKeyRef:
@@ -154,16 +175,16 @@ spec:
                     configMapKeyRef:
                       name: dependency-check-config
                       key: MONGO_LOGS_COLLECTION
-                - name: NVD_API_ENDPOINT
-                  valueFrom:
-                    configMapKeyRef:
-                      name: dependency-check-config
-                      key: NVD_API_ENDPOINT
-                      optional: true
-                
-                # Internal persistent data directory path
+
+                # Persistent data and cache paths
                 - name: DATA_DIR
                   value: "/data"
+                - name: TRIVY_CACHE_DIR
+                  value: "/data/trivy-cache"
+                - name: PIP_NO_CACHE_DIR
+                  value: "1"
+                - name: NPM_CONFIG_CACHE
+                  value: "/tmp/.npm"
 
               volumeMounts:
                 - name: nvd-database-cache
