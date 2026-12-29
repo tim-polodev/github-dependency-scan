@@ -1,17 +1,18 @@
 # Local active Kubernetes configuration directory
 k8s/
 
+# Local docs, AI tooling, and spec drafts
+docs/
+.claude/
+.agent/
+openspec/
+
 # Local built image tarballs and cache files
 image.tar
-__pycache__/
-*.pyc
+*.tar
+*.tar.gz
 
-# IDE files
-.idea/
-.DS_Store
-docs/
-
-# API
+# Python / API
 __pycache__/
 *.py[cod]
 *$py.class
@@ -19,6 +20,7 @@ __pycache__/
 .Python
 env/
 venv/
+.venv/
 ENV/
 build/
 develop-eggs/
@@ -43,8 +45,9 @@ dashboard/.env.local
 
 # Environment files
 .env
-.env.*.local
-.env.*.swp
+.env.*
+!.env.example
+!dashboard/.env.example
 
 # IDE
 .vscode/
@@ -57,9 +60,6 @@ dashboard/.env.local
 Thumbs.db
 
 # Testing
+.pytest_cache/
 .coverage
 htmlcov/
-
-# Docker/Build artifacts
-*.tar.gz
-*.tar
