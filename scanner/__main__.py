@@ -12,7 +12,7 @@ import sys
 import datetime
 
 from scanner.alerting import send_alert
-from scanner.config import TRIVY_CACHE_DIR
+from scanner.config import TRIVY_CACHE_DIR, validate_scanner_config
 from scanner.github import fetch_repositories
 from scanner.logging_setup import logger
 from scanner.repository import scan_repository
@@ -24,6 +24,7 @@ def main():
     start_time = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
     status = "SUCCESS"
 
+    validate_scanner_config()
     logger.info("Starting Daily Trivy Dependency Scan...")
 
     try:

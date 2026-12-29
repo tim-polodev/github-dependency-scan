@@ -23,8 +23,8 @@ def send_alert(results):
     subject = f"[Security Alert] Daily Dependency-Check: {len(repos_with_vulns)} repos have vulnerabilities"
 
     body_lines = [
-        "OWASP Dependency-Check Daily Scan Report",
-        "========================================",
+        "Dependency-Check Daily Scan Report",
+        "==================================",
         f"Total Repositories Scanned: {total_repos_scanned}",
         f"Repositories with Vulnerabilities (Severity >= {SEVERITY_THRESHOLD}): {len(repos_with_vulns)}",
         "",
@@ -43,6 +43,14 @@ def send_alert(results):
         body_lines.append(f"\nRepository: {r['repo_name']}")
         body_lines.append(f"  Total Risks: {len(r['findings'])}")
         body_lines.append(f"  Breakdown: {breakdown_line}")
+        rem = r.get("remediation") or {}
+        action = rem.get("action")
+        if rem.get("pr_url") and action == "pr_created":
+            body_lines.append(f"  Pull Request: {rem['pr_url']}")
+        elif rem.get("pr_url") and action == "existing_pr":
+            body_lines.append(f"  Pull Request (existing): {rem['pr_url']}")
+        elif action == "ai_job_spawned" and rem.get("job_name"):
+            body_lines.append(f"  AI Remediation Job: {rem['job_name']} (in progress)")
         body_lines.append("")
 
     body_lines.append("\nThis is an automated notification from your Kubernetes Dependency-Check cronjob.")

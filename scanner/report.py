@@ -91,3 +91,45 @@ def parse_report(repo_name, report_data):
         "findings": findings,
         "severity_breakdown": severity_breakdown
     }
+
+
+def parse_trivy_detailed(report_data, min_severity="HIGH"):
+    """Extract structured vulnerability records from Trivy JSON for AI remediation briefs."""
+    detailed = []
+    seen = set()
+    threshold_weight = get_severity_weight(min_severity)
+
+    for result in (report_data or {}).get("Results") or []:
+        target = result.get("Target") or ""
+        for vuln in result.get("Vulnerabilities") or []:
+            raw_sev = (vuln.get("Severity") or "UNSPECIFIED").upper()
+            severity = "UNSPECIFIED" if raw_sev == "UNKNOWN" else raw_sev
+            if get_severity_weight(severity) < threshold_weight:
+                continue
+
+            cve = vuln.get("VulnerabilityID") or ""
+            pkg_name = vuln.get("PkgName") or ""
+            installed = vuln.get("InstalledVersion") or ""
+            fixed = vuln.get("FixedVersion") or ""
+
+            dedup_key = (cve, pkg_name, installed, target)
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+
+            raw_title = (vuln.get("Title") or "").strip()
+            raw_desc = (vuln.get("Description") or raw_title or "No description available.").strip()
+            description = raw_desc[:400] + "..." if len(raw_desc) > 400 else raw_desc
+
+            detailed.append({
+                "cve": cve,
+                "pkg_name": pkg_name,
+                "installed_version": installed,
+                "fixed_version": fixed,
+                "target": target,
+                "severity": severity,
+                "title": raw_title[:200],
+                "description": description,
+            })
+
+    return detailed

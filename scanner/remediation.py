@@ -1,21 +1,27 @@
 """
-scanner.remediation — Auto-remediation via pip-audit / npm audit fix and GitHub PR creation.
+scanner.remediation — Tier-1 deterministic remediation + Tier-2 AI Job handoff.
 """
+import datetime
+import fnmatch
+import json
 import os
 import re
-import fnmatch
-import datetime
 import subprocess
+import tempfile
 
 import requests
 
+from scanner import config
 from scanner.config import (
     FIX_BREAKING_CHANGES,
     CMD_TIMEOUT_SECONDS,
     HTTP_TIMEOUT_SECONDS,
+    TRIVY_CACHE_DIR,
 )
-from scanner.github import find_open_auto_remediation_pr, get_github_headers
+from scanner.github import find_open_auto_remediation_pr, get_github_headers, get_github_session
+from scanner.k8s_jobs import spawn_ai_remediation_job
 from scanner.logging_setup import logger
+from scanner.report import parse_trivy_detailed
 from scanner.utils import run_cmd
 
 _GIT_TIMEOUT_SECONDS = 120
@@ -75,10 +81,34 @@ def filter_remediation_files(porcelain_output):
     return matched
 
 
+def _rescan_remaining_detailed(repo_dir):
+    """Re-scan repo_dir with Trivy FS and return remaining HIGH/CRITICAL detailed findings."""
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        report_file = os.path.join(tmp_dir, "trivy-rescan.json")
+        cmd = [
+            "trivy", "fs",
+            "--scanners", "vuln",
+            "--format", "json",
+            "--output", report_file,
+            "--cache-dir", TRIVY_CACHE_DIR,
+            "--skip-db-update",
+            "--quiet",
+            "--skip-dirs", "node_modules,.venv,venv,dist,build,.git,.scanner_venv",
+            "--skip-files", "*.tar,*.tar.gz,*.tgz,*.zip",
+            repo_dir,
+        ]
+        run_cmd(cmd, capture=False, timeout=CMD_TIMEOUT_SECONDS)
+        if not os.path.exists(report_file):
+            return None
+        with open(report_file, "r") as f:
+            rescan_data = json.load(f)
+        return parse_trivy_detailed(rescan_data, min_severity="HIGH")
+
+
 # ── Main remediation entry point ──────────────────────────────────────────────
 
-def remediate_and_create_pr(repo, temp_dir, report):
-    """Run auto-remediation inside temp_dir and create a Pull Request if changes are made."""
+def remediate_and_create_pr(repo, temp_dir, report, raw_report_data=None):
+    """Run Tier-1 deterministic remediation; escalate to Tier-2 AI Job if CVEs remain."""
     repo_name = repo['full_name']
     default_branch = repo.get('default_branch', 'main')
 
@@ -90,12 +120,18 @@ def remediate_and_create_pr(repo, temp_dir, report):
             f"{existing_pr['html_url']}) is still open/not merged. "
             f"Skipping remediation and duplicate PR creation."
         )
-        return
+        return {
+            "action": "existing_pr",
+            "pr_url": existing_pr["html_url"],
+            "pr_number": existing_pr["number"],
+        }
 
-    # 2. Run ecosystem-specific remediation tools
+    # 2. Run ecosystem-specific deterministic remediation tools (Tier 1)
+    tier1_actions = []
     req_file = os.path.join(temp_dir, "requirements.txt")
     if os.path.exists(req_file):
         logger.info(f"[{repo_name}] Running pre-installed pip-audit --fix...")
+        tier1_actions.append("pip-audit --fix")
         try:
             run_cmd(
                 ["pip-audit", "-r", "requirements.txt", "--fix"],
@@ -118,8 +154,10 @@ def remediate_and_create_pr(repo, temp_dir, report):
         if FIX_BREAKING_CHANGES:
             logger.info(f"[{repo_name}] Found package.json. Running npm audit fix --force...")
             npm_cmd.append("--force")
+            tier1_actions.append("npm audit fix --force")
         else:
             logger.info(f"[{repo_name}] Found package.json. Running npm audit fix...")
+            tier1_actions.append("npm audit fix")
         try:
             run_cmd(npm_cmd, cwd=temp_dir, check=False, timeout=CMD_TIMEOUT_SECONDS)
         except Exception as e:
@@ -133,6 +171,28 @@ def remediate_and_create_pr(repo, temp_dir, report):
             timeout=_GIT_TIMEOUT_SECONDS,
         )
         changed_files = filter_remediation_files(status_res.stdout)
+
+        # 4. If Tier-2 AI remediation is enabled, re-scan with Trivy before opening a Tier-1 PR
+        if config.AI_REMEDIATION_ENABLED:
+            remaining = None
+            try:
+                remaining = _rescan_remaining_detailed(temp_dir)
+            except Exception as e:
+                logger.warning(f"[{repo_name}] Tier-1 Trivy re-scan failed: {str(e)}")
+            if remaining is None and raw_report_data is not None:
+                remaining = parse_trivy_detailed(raw_report_data, min_severity="HIGH")
+
+            if remaining:
+                summary = (
+                    f"Tier-1 ({', '.join(tier1_actions) or 'none'}) left "
+                    f"{len(remaining)} HIGH/CRITICAL vulnerabilities unresolved."
+                )
+                logger.info(f"[{repo_name}] {summary} Spawning Tier-2 AI remediation Job...")
+                job_name = spawn_ai_remediation_job(repo, remaining, tier1_summary=summary)
+                if job_name:
+                    return {"action": "ai_job_spawned", "job_name": job_name}
+                return None
+
         if not changed_files:
             logger.info(
                 f"[{repo_name}] No dependency files were modified during remediation. "
@@ -157,7 +217,7 @@ def remediate_and_create_pr(repo, temp_dir, report):
         except Exception as e:
             logger.warning(f"[{repo_name}] Failed to get HEAD commit SHA: {str(e)}")
 
-        # 4. Create branch and stage ONLY allowed dependency files
+        # 5. Create branch and stage ONLY allowed dependency files
         timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H%M%S")
         branch_name = f"dependency-check/auto-remediations-{timestamp}"
 
@@ -176,11 +236,11 @@ def remediate_and_create_pr(repo, temp_dir, report):
             timeout=_GIT_TIMEOUT_SECONDS,
         )
 
-        # 5. Push to remote
+        # 6. Push to remote
         logger.info(f"[{repo_name}] Pushing branch {branch_name} to remote...")
         run_cmd(["git", "push", "origin", branch_name], cwd=temp_dir, timeout=_GIT_TIMEOUT_SECONDS)
 
-        # 6. Create Pull Request via GitHub API
+        # 7. Create Pull Request via GitHub API
         headers = get_github_headers()
 
         findings_list = []
@@ -224,14 +284,15 @@ def remediate_and_create_pr(repo, temp_dir, report):
         pr_data = pr_res.json()
         pr_number = pr_data["number"]
         pr_url = pr_data["html_url"]
+        pr_author = (pr_data.get("user") or {}).get("login")
         logger.info(f"[{repo_name}] Created Pull Request #{pr_number} successfully: {pr_url}")
 
-        # 7. Request review and tag author of last commit
+        # 8. Request review and tag author of last commit
         author_username = None
         if last_commit_sha:
             try:
                 commit_url = f"https://api.github.com/repos/{repo_name}/commits/{last_commit_sha}"
-                commit_res = requests.get(
+                commit_res = get_github_session().get(
                     commit_url,
                     headers=headers,
                     timeout=HTTP_TIMEOUT_SECONDS,
@@ -247,20 +308,26 @@ def remediate_and_create_pr(repo, temp_dir, report):
             logger.info(f"[{repo_name}] Falling back to repo owner username: {author_username}")
 
         if author_username:
-            reviewers_url = f"https://api.github.com/repos/{repo_name}/pulls/{pr_number}/requested_reviewers"
-            rev_res = requests.post(
-                reviewers_url,
-                headers=headers,
-                json={"reviewers": [author_username]},
-                timeout=HTTP_TIMEOUT_SECONDS,
-            )
-            if rev_res.status_code == 201:
-                logger.info(f"[{repo_name}] Assigned reviewer: {author_username}")
-            else:
-                logger.warning(
-                    f"[{repo_name}] Failed to assign reviewer {author_username}: "
-                    f"{rev_res.status_code} - {rev_res.text}"
+            if pr_author and author_username.lower() == pr_author.lower():
+                logger.info(
+                    f"[{repo_name}] Skipping reviewer assignment for {author_username} "
+                    f"(same user as PR author)."
                 )
+            else:
+                reviewers_url = f"https://api.github.com/repos/{repo_name}/pulls/{pr_number}/requested_reviewers"
+                rev_res = requests.post(
+                    reviewers_url,
+                    headers=headers,
+                    json={"reviewers": [author_username]},
+                    timeout=HTTP_TIMEOUT_SECONDS,
+                )
+                if rev_res.status_code == 201:
+                    logger.info(f"[{repo_name}] Assigned reviewer: {author_username}")
+                else:
+                    logger.warning(
+                        f"[{repo_name}] Failed to assign reviewer {author_username}: "
+                        f"{rev_res.status_code} - {rev_res.text}"
+                    )
 
             comments_url = f"https://api.github.com/repos/{repo_name}/issues/{pr_number}/comments"
             comment_res = requests.post(
@@ -277,6 +344,8 @@ def remediate_and_create_pr(repo, temp_dir, report):
                 logger.warning(
                     f"[{repo_name}] Failed to add comment: {comment_res.status_code} - {comment_res.text}"
                 )
+
+        return {"action": "pr_created", "pr_url": pr_url, "pr_number": pr_number}
 
     except subprocess.CalledProcessError as e:
         logger.error(f"[{repo_name}] Command failure during auto-remediation/push: {str(e)}")

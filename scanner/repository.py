@@ -105,7 +105,9 @@ def scan_repository(repo):
             )
             if has_high_or_critical:
                 logger.info(f"[{repo_name}] HIGH/CRITICAL vulnerabilities found. Running auto-remediation...")
-                remediate_and_create_pr(repo, temp_dir, report)
+                remediation_info = remediate_and_create_pr(repo, temp_dir, report, raw_report_data=report_data)
+                if remediation_info:
+                    report["remediation"] = remediation_info
         return report
 
     except subprocess.TimeoutExpired:

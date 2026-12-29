@@ -217,10 +217,22 @@ def test_fetch_repositories_skips_archived_and_forked(monkeypatch):
     monkeypatch.setattr(github, "GITHUB_USER", "u")
     monkeypatch.setattr(github, "SKIP_ARCHIVED_REPOS", True)
     monkeypatch.setattr(github, "SKIP_FORKED_REPOS", True)
-    monkeypatch.setattr(github.requests, "get", fake_get)
+    dummy_session = MagicMock()
+    dummy_session.get = fake_get
+    monkeypatch.setattr(github, "get_github_session", lambda: dummy_session)
 
     repos = github.fetch_repositories()
     assert [r["full_name"] for r in repos] == ["u/active"]
+
+
+def test_create_github_session_configures_retries():
+    session = github.create_github_session()
+    https_adapter = session.get_adapter("https://api.github.com")
+    http_adapter = session.get_adapter("http://api.github.com")
+    assert https_adapter.max_retries.connect >= 3
+    assert https_adapter.max_retries.status >= 3
+    assert http_adapter.max_retries.connect >= 3
+    assert http_adapter.max_retries.status >= 3
 
 
 def test_get_bounded_logs_truncates_and_keeps_tail():

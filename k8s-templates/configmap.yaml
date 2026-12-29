@@ -7,7 +7,7 @@ metadata:
     app.kubernetes.io/name: dependency-check
 data:
   # GitHub configuration
-  GITHUB_USER: "<YOUR_GITHUB_USER>" # e.g. tim-polodev
+  GITHUB_USER: "<YOUR_GITHUB_USER>" # e.g. your-github-username
   GITHUB_ORG: ""                     # Optional: Organization name to scan
   GITHUB_REPOS: ""                   # Optional: Comma-separated list of repos (e.g. owner/repo1,owner/repo2)
 
@@ -28,5 +28,27 @@ data:
   # Vulnerability Scan threshold (HIGH or CRITICAL recommended)
   SEVERITY_THRESHOLD: "HIGH"
 
-  # MongoDB collection for storing execution logs
+  # MongoDB collections
   MONGO_LOGS_COLLECTION: "execution_logs"
+  AI_REMEDIATION_COLLECTION: "ai_remediations"
+
+  # ── Tier-2 AI Auto-Remediation (Provider-Agnostic OpenCode + K8s Jobs) ──
+  # Set to "true" after configuring opencode-config, ai-provider-secrets, and AI_JOB_IMAGE.
+  AI_REMEDIATION_ENABLED: "false"
+  AI_MODEL: "primary-provider/your-default-model"
+  AI_FALLBACK_MODEL: "fallback-provider/your-fallback-model"
+  AI_MAX_BUDGET_USD: "1.0"
+  AI_INPUT_COST_PER_1M_USD: "0.27"
+  AI_OUTPUT_COST_PER_1M_USD: "1.10"
+  AI_MAX_RETRIES: "3"
+  AI_MAX_CONCURRENT_JOBS: "1"
+  AI_JOB_TIMEOUT_SECONDS: "900"
+  AI_JOB_IMAGE: "<YOUR_REMEDIATOR_IMAGE_PATH>" # e.g. ghcr.io/your-org/dependency-remediator:latest
+  AI_JOB_IMAGE_PULL_POLICY: "IfNotPresent"
+  AI_JOB_CPU_REQUEST: "250m"
+  AI_JOB_CPU_LIMIT: "1000m"
+  AI_JOB_MEMORY_REQUEST: "512Mi"
+  AI_JOB_MEMORY_LIMIT: "2Gi"
+  AI_OPENCODE_CONFIGMAP: "opencode-config"
+  AI_PROVIDER_SECRET: "ai-provider-secrets"
+  AI_TRIVY_PVC_NAME: "dependency-check-nvd-cache"

@@ -11,19 +11,24 @@ _REDACT_PATTERNS = [
     (re.compile(r"https://x-access-token:[^@\s]+@"), "https://x-access-token:***@"),
     (re.compile(r"https://(?!x-access-token:\*\*\*@)[^:\s/@]+:[^@\s]+@github\.com"), "https://***@github.com"),
     (re.compile(r"(--nvdApiKey|--password|--token)\s+\S+"), r"\1 ***"),
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]{8,}"), r"\1***"),
 ]
+
+_SECRET_ENV_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET")
 
 
 def redact_secrets(text):
-    """Mask tokens, credentials, and sensitive CLI flags in log output."""
+    """Mask tokens, credentials, Bearer headers, and secret env values in log output."""
     if not text:
         return text
     redacted = str(text)
     for pattern, replacement in _REDACT_PATTERNS:
         redacted = pattern.sub(replacement, redacted)
-    github_token = os.getenv("GITHUB_TOKEN")
-    if github_token:
-        redacted = redacted.replace(github_token, "***")
+    for env_name, env_val in os.environ.items():
+        if env_val and len(env_val) >= 8 and (
+            env_name == "GITHUB_TOKEN" or env_name.endswith(_SECRET_ENV_SUFFIXES)
+        ):
+            redacted = redacted.replace(env_val, "***")
     return redacted
 
 

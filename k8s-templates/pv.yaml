@@ -21,4 +21,4 @@ spec:
               operator: In
               values:
                 # Hostname of the target worker node where directory is located
-                - <YOUR_NODE_HOSTNAME> # e.g. dell6500t
+                - <YOUR_NODE_HOSTNAME> # e.g. your-worker-node

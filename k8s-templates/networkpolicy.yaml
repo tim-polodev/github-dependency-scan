@@ -1,0 +1,51 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ai-remediator-egress
+  namespace: dependency-check
+  labels:
+    app.kubernetes.io/name: dependency-check
+    app.kubernetes.io/component: ai-remediator
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: ai-remediator
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    # Allow DNS resolution
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Allow HTTPS egress to public endpoints (GitHub, package registries, LLM APIs)
+    # while blocking RFC1918 private networks and link-local/metadata endpoints.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+              - 100.64.0.0/10
+      ports:
+        - protocol: TCP
+          port: 443
+    # Optional: allow MongoDB egress if your MongoDB runs inside the cluster.
+    # Replace the namespace/pod selectors to match your deployment.
+    # - to:
+    #     - namespaceSelector:
+    #         matchLabels:
+    #           kubernetes.io/metadata.name: databases
+    #   ports:
+    #     - protocol: TCP
+    #       port: 27017

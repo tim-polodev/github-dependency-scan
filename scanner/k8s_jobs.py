@@ -1,0 +1,453 @@
+"""
+scanner.k8s_jobs — Spawn isolated, split-privilege Kubernetes Jobs for AI auto-remediation.
+
+Uses the Kubernetes batch/v1 REST API directly via `requests` and the Pod's
+in-cluster ServiceAccount token (no external Kubernetes Python SDK required).
+"""
+import base64
+import datetime
+import gzip
+import hashlib
+import json
+import os
+import re
+
+import requests
+
+from scanner import config
+from scanner.logging_setup import logger
+
+_SA_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+_SA_CA_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+_SA_NAMESPACE_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+_K8S_API_HOST = "https://kubernetes.default.svc"
+
+_LABEL_APP = "dependency-check"
+_LABEL_COMPONENT = "ai-remediator"
+_LABEL_REPO = "dependency-check/repo"
+
+_NON_RFC1123_RE = re.compile(r"[^a-z0-9-]+")
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def resolve_namespace():
+    """Return configured namespace, in-cluster SA namespace, or default."""
+    if config.AI_JOB_NAMESPACE:
+        return config.AI_JOB_NAMESPACE
+    if os.path.isfile(_SA_NAMESPACE_PATH):
+        try:
+            ns = open(_SA_NAMESPACE_PATH, "r").read().strip()
+            if ns:
+                return ns
+        except OSError:
+            pass
+    return "dependency-check"
+
+
+def sanitize_repo_label(repo_name):
+    """Convert owner/repo into a deterministic RFC 1123 label value (<= 63 chars)."""
+    slug = _NON_RFC1123_RE.sub("-", (repo_name or "repo").lower()).strip("-") or "repo"
+    digest = hashlib.sha256((repo_name or "repo").encode("utf-8")).hexdigest()[:8]
+    max_slug = 63 - len(digest) - 1
+    return f"{slug[:max_slug].rstrip('-')}-{digest}"
+
+
+def sanitize_job_name(repo_name, timestamp=None):
+    """Build an RFC 1123 compliant Kubernetes Job name (<= 63 chars)."""
+    if timestamp is None:
+        timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H%M%S")
+    prefix = "ai-fix-"
+    ts_part = f"-{timestamp}"
+    slug = _NON_RFC1123_RE.sub("-", (repo_name or "repo").lower()).strip("-") or "repo"
+    digest = hashlib.sha256((repo_name or "repo").encode("utf-8")).hexdigest()[:6]
+    max_slug = 63 - len(prefix) - len(digest) - 1 - len(ts_part)
+    slug = slug[:max_slug].rstrip("-") or "r"
+    return f"{prefix}{slug}-{digest}{ts_part}"
+
+
+def _sanitize_text(text, max_len=400):
+    """Strip control characters and truncate untrusted advisory text."""
+    cleaned = _CTRL_CHARS_RE.sub(" ", str(text or "")).strip()
+    if len(cleaned) > max_len:
+        return cleaned[:max_len] + "..."
+    return cleaned
+
+
+def build_brief(repo, findings, tier1_summary=""):
+    """Build a sanitized, serializable remediation brief for the worker Job."""
+    safe_findings = []
+    for item in (findings or [])[:100]:
+        safe_findings.append({
+            "cve": _sanitize_text(item.get("cve"), 64),
+            "pkg_name": _sanitize_text(item.get("pkg_name"), 128),
+            "installed_version": _sanitize_text(item.get("installed_version"), 64),
+            "fixed_version": _sanitize_text(item.get("fixed_version"), 64),
+            "target": _sanitize_text(item.get("target"), 256),
+            "severity": _sanitize_text(item.get("severity"), 16).upper(),
+            "title": _sanitize_text(item.get("title"), 200),
+            "description": _sanitize_text(item.get("description"), 400),
+        })
+
+    return {
+        "repo_name": repo["full_name"],
+        "clone_url": repo.get("clone_url", f"https://github.com/{repo['full_name']}.git"),
+        "default_branch": repo.get("default_branch", "main"),
+        "owner_login": (repo.get("owner") or {}).get("login", ""),
+        "tier1_summary": _sanitize_text(tier1_summary, 500),
+        "findings": safe_findings,
+    }
+
+
+def encode_brief(brief_dict):
+    """Compress and base64-encode a brief dictionary for env-var transport."""
+    raw = json.dumps(brief_dict, separators=(",", ":")).encode("utf-8")
+    compressed = gzip.compress(raw)
+    return base64.b64encode(compressed).decode("ascii")
+
+
+def decode_brief(b64_str):
+    """Decode a gzip+base64 brief payload back into a dictionary."""
+    compressed = base64.b64decode(b64_str.encode("ascii"))
+    raw = gzip.decompress(compressed)
+    return json.loads(raw.decode("utf-8"))
+
+
+def _in_cluster_auth():
+    """Return (headers, verify_path) for in-cluster Kubernetes API calls."""
+    if not os.path.isfile(_SA_TOKEN_PATH):
+        raise RuntimeError("In-cluster ServiceAccount token not found; cannot spawn K8s Job.")
+    token = open(_SA_TOKEN_PATH, "r").read().strip()
+    verify = _SA_CA_PATH if os.path.isfile(_SA_CA_PATH) else True
+    return {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}, verify
+
+
+def count_active_remediation_jobs(namespace=None, repo_label=None):
+    """Count currently active AI remediation Jobs in the namespace (optionally for one repo)."""
+    ns = namespace or resolve_namespace()
+    headers, verify = _in_cluster_auth()
+    selector = f"app.kubernetes.io/component={_LABEL_COMPONENT}"
+    if repo_label:
+        selector += f",{_LABEL_REPO}={repo_label}"
+    url = f"{_K8S_API_HOST}/apis/batch/v1/namespaces/{ns}/jobs"
+    res = requests.get(
+        url,
+        headers=headers,
+        params={"labelSelector": selector},
+        verify=verify,
+        timeout=config.HTTP_TIMEOUT_SECONDS,
+    )
+    if res.status_code != 200:
+        raise RuntimeError(f"Failed to list remediation Jobs: {res.status_code} - {res.text}")
+
+    active = 0
+    for job in (res.json() or {}).get("items") or []:
+        status = job.get("status") or {}
+        if (status.get("active") or 0) > 0:
+            active += 1
+            continue
+        conditions = status.get("conditions") or []
+        finished = any(
+            c.get("type") in ("Complete", "Failed") and c.get("status") == "True"
+            for c in conditions
+        )
+        if not finished and status.get("completionTime") is None:
+            active += 1
+    return active
+
+
+def build_remediation_job_manifest(
+    repo,
+    findings,
+    tier1_summary="",
+    namespace=None,
+    timestamp=None,
+):
+    """Build a hardened, split-privilege batch/v1 Job manifest for AI remediation."""
+    ns = namespace or resolve_namespace()
+    repo_name = repo["full_name"]
+    repo_label = sanitize_repo_label(repo_name)
+    job_name = sanitize_job_name(repo_name, timestamp=timestamp)
+    brief_b64 = encode_brief(build_brief(repo, findings, tier1_summary=tier1_summary))
+    image = config.AI_JOB_IMAGE
+
+    common_container_security = {
+        "allowPrivilegeEscalation": False,
+        "readOnlyRootFilesystem": False,
+        "capabilities": {"drop": ["ALL"]},
+    }
+    common_resources = {
+        "requests": {
+            "cpu": config.AI_JOB_CPU_REQUEST,
+            "memory": config.AI_JOB_MEMORY_REQUEST,
+        },
+        "limits": {
+            "cpu": config.AI_JOB_CPU_LIMIT,
+            "memory": config.AI_JOB_MEMORY_LIMIT,
+        },
+    }
+
+    return {
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": {
+            "name": job_name,
+            "namespace": ns,
+            "labels": {
+                "app.kubernetes.io/name": _LABEL_APP,
+                "app.kubernetes.io/component": _LABEL_COMPONENT,
+                _LABEL_REPO: repo_label,
+            },
+        },
+        "spec": {
+            "activeDeadlineSeconds": config.AI_JOB_TIMEOUT_SECONDS,
+            "backoffLimit": 0,
+            "ttlSecondsAfterFinished": 3600,
+            "template": {
+                "metadata": {
+                    "labels": {
+                        "app.kubernetes.io/name": _LABEL_APP,
+                        "app.kubernetes.io/component": _LABEL_COMPONENT,
+                        _LABEL_REPO: repo_label,
+                    },
+                },
+                "spec": {
+                    "automountServiceAccountToken": False,
+                    "restartPolicy": "Never",
+                    "securityContext": {
+                        "runAsNonRoot": True,
+                        "runAsUser": 1000,
+                        "runAsGroup": 1000,
+                        "fsGroup": 1000,
+                        "seccompProfile": {"type": "RuntimeDefault"},
+                    },
+                    "initContainers": [
+                        {
+                            "name": "clone-repo",
+                            "image": image,
+                            "imagePullPolicy": config.AI_JOB_IMAGE_PULL_POLICY,
+                            "args": ["clone"],
+                            "securityContext": common_container_security,
+                            "resources": {
+                                "requests": {"cpu": "100m", "memory": "128Mi"},
+                                "limits": {"cpu": "500m", "memory": "512Mi"},
+                            },
+                            "env": [
+                                {
+                                    "name": "GITHUB_TOKEN",
+                                    "valueFrom": {
+                                        "secretKeyRef": {
+                                            "name": "dependency-check-secrets",
+                                            "key": "GITHUB_TOKEN",
+                                        }
+                                    },
+                                },
+                                {"name": "REMEDIATION_BRIEF_B64", "value": brief_b64},
+                                {"name": "WORKSPACE_DIR", "value": "/workspace"},
+                            ],
+                            "volumeMounts": [
+                                {"name": "workspace", "mountPath": "/workspace"},
+                            ],
+                        },
+                        {
+                            # Intentionally receives NO GITHUB_TOKEN, AWS_*, or MONGO_URI
+                            "name": "ai-agent-loop",
+                            "image": image,
+                            "imagePullPolicy": config.AI_JOB_IMAGE_PULL_POLICY,
+                            "args": ["remediate"],
+                            "securityContext": common_container_security,
+                            "resources": common_resources,
+                            "envFrom": [
+                                {
+                                    "secretRef": {
+                                        "name": config.AI_PROVIDER_SECRET,
+                                        "optional": True,
+                                    }
+                                }
+                            ],
+                            "env": [
+                                {"name": "WORKSPACE_DIR", "value": "/workspace"},
+                                {"name": "OPENCODE_CONFIG", "value": "/etc/opencode/opencode.json"},
+                                {"name": "AI_MODEL", "value": config.AI_MODEL},
+                                {"name": "AI_FALLBACK_MODEL", "value": config.AI_FALLBACK_MODEL},
+                                {"name": "AI_MAX_BUDGET_USD", "value": str(config.AI_MAX_BUDGET_USD)},
+                                {"name": "AI_MAX_RETRIES", "value": str(config.AI_MAX_RETRIES)},
+                                {
+                                    "name": "AI_INPUT_COST_PER_1M_USD",
+                                    "value": str(config.AI_INPUT_COST_PER_1M_USD),
+                                },
+                                {
+                                    "name": "AI_OUTPUT_COST_PER_1M_USD",
+                                    "value": str(config.AI_OUTPUT_COST_PER_1M_USD),
+                                },
+                                {"name": "TRIVY_CACHE_DIR", "value": "/data/trivy-cache"},
+                                {"name": "SEVERITY_THRESHOLD", "value": config.SEVERITY_THRESHOLD},
+                                {"name": "PIP_NO_CACHE_DIR", "value": "1"},
+                                {"name": "NPM_CONFIG_CACHE", "value": "/tmp/.npm"},
+                                {"name": "HOME", "value": "/tmp/home"},
+                                {"name": "XDG_CONFIG_HOME", "value": "/tmp/home/.config"},
+                                {"name": "XDG_DATA_HOME", "value": "/tmp/home/.local/share"},
+                            ],
+                            "volumeMounts": [
+                                {"name": "workspace", "mountPath": "/workspace"},
+                                {
+                                    "name": "opencode-config",
+                                    "mountPath": "/etc/opencode",
+                                    "readOnly": True,
+                                },
+                                {
+                                    "name": "trivy-cache",
+                                    "mountPath": "/data",
+                                    "readOnly": True,
+                                },
+                            ],
+                        },
+                    ],
+                    "containers": [
+                        {
+                            # Intentionally receives NO AI provider secrets
+                            "name": "pr-publisher",
+                            "image": image,
+                            "imagePullPolicy": config.AI_JOB_IMAGE_PULL_POLICY,
+                            "args": ["publish"],
+                            "securityContext": common_container_security,
+                            "resources": {
+                                "requests": {"cpu": "100m", "memory": "128Mi"},
+                                "limits": {"cpu": "500m", "memory": "512Mi"},
+                            },
+                            "env": [
+                                {"name": "WORKSPACE_DIR", "value": "/workspace"},
+                                {
+                                    "name": "GITHUB_TOKEN",
+                                    "valueFrom": {
+                                        "secretKeyRef": {
+                                            "name": "dependency-check-secrets",
+                                            "key": "GITHUB_TOKEN",
+                                        }
+                                    },
+                                },
+                                {
+                                    "name": "AWS_ACCESS_KEY_ID",
+                                    "valueFrom": {
+                                        "secretKeyRef": {
+                                            "name": "dependency-check-secrets",
+                                            "key": "AWS_ACCESS_KEY_ID",
+                                            "optional": True,
+                                        }
+                                    },
+                                },
+                                {
+                                    "name": "AWS_SECRET_ACCESS_KEY",
+                                    "valueFrom": {
+                                        "secretKeyRef": {
+                                            "name": "dependency-check-secrets",
+                                            "key": "AWS_SECRET_ACCESS_KEY",
+                                            "optional": True,
+                                        }
+                                    },
+                                },
+                                {
+                                    "name": "MONGO_URI",
+                                    "valueFrom": {
+                                        "secretKeyRef": {
+                                            "name": "dependency-check-secrets",
+                                            "key": "MONGO_URI",
+                                            "optional": True,
+                                        }
+                                    },
+                                },
+                                {"name": "AWS_REGION", "value": config.AWS_REGION},
+                                {"name": "AWS_SNS_TOPIC_ARN", "value": config.AWS_SNS_TOPIC_ARN},
+                                {"name": "MONGO_DB", "value": config.MONGO_DB},
+                                {
+                                    "name": "AI_REMEDIATION_COLLECTION",
+                                    "value": config.AI_REMEDIATION_COLLECTION,
+                                },
+                                {"name": "AI_MAX_BUDGET_USD", "value": str(config.AI_MAX_BUDGET_USD)},
+                            ],
+                            "volumeMounts": [
+                                {"name": "workspace", "mountPath": "/workspace"},
+                            ],
+                        }
+                    ],
+                    "volumes": [
+                        {"name": "workspace", "emptyDir": {"sizeLimit": "2Gi"}},
+                        {
+                            "name": "opencode-config",
+                            "configMap": {"name": config.AI_OPENCODE_CONFIGMAP},
+                        },
+                        {
+                            "name": "trivy-cache",
+                            "persistentVolumeClaim": {"claimName": config.AI_TRIVY_PVC_NAME},
+                        },
+                    ],
+                },
+            },
+        },
+    }
+
+
+def spawn_ai_remediation_job(repo, findings, tier1_summary=""):
+    """Spawn an ephemeral K8s Job for Tier-2 AI remediation if limits allow.
+
+    Returns the created Job name, or None if skipped or disabled.
+    """
+    repo_name = repo["full_name"]
+    if not config.AI_REMEDIATION_ENABLED:
+        return None
+    if not config.AI_MODEL:
+        logger.warning(f"[{repo_name}] AI_REMEDIATION_ENABLED is true but AI_MODEL is empty; skipping.")
+        return None
+    if not config.AI_JOB_IMAGE:
+        logger.warning(f"[{repo_name}] AI_REMEDIATION_ENABLED is true but AI_JOB_IMAGE is empty; skipping.")
+        return None
+
+    ns = resolve_namespace()
+    repo_label = sanitize_repo_label(repo_name)
+
+    try:
+        repo_active = count_active_remediation_jobs(namespace=ns, repo_label=repo_label)
+        if repo_active > 0:
+            logger.info(
+                f"[{repo_name}] An AI remediation Job is already active in namespace '{ns}'; skipping."
+            )
+            return None
+
+        total_active = count_active_remediation_jobs(namespace=ns)
+        if total_active >= config.AI_MAX_CONCURRENT_JOBS:
+            logger.info(
+                f"[{repo_name}] Active AI remediation Jobs ({total_active}) reached "
+                f"AI_MAX_CONCURRENT_JOBS ({config.AI_MAX_CONCURRENT_JOBS}); deferring."
+            )
+            return None
+
+        manifest = build_remediation_job_manifest(
+            repo,
+            findings,
+            tier1_summary=tier1_summary,
+            namespace=ns,
+        )
+        job_name = manifest["metadata"]["name"]
+        headers, verify = _in_cluster_auth()
+        url = f"{_K8S_API_HOST}/apis/batch/v1/namespaces/{ns}/jobs"
+        res = requests.post(
+            url,
+            headers=headers,
+            json=manifest,
+            verify=verify,
+            timeout=config.HTTP_TIMEOUT_SECONDS,
+        )
+        if res.status_code not in (200, 201):
+            logger.error(
+                f"[{repo_name}] Failed to create AI remediation Job '{job_name}': "
+                f"{res.status_code} - {res.text}"
+            )
+            return None
+
+        logger.info(
+            f"[{repo_name}] Spawned AI remediation Job '{job_name}' in namespace '{ns}' "
+            f"(model={config.AI_MODEL}, budget=${config.AI_MAX_BUDGET_USD:.2f})."
+        )
+        return job_name
+    except Exception as e:
+        logger.error(f"[{repo_name}] Error spawning AI remediation Job: {str(e)}")
+        return None

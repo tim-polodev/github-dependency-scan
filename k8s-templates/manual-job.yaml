@@ -14,6 +14,7 @@ spec:
       labels:
         app.kubernetes.io/name: dependency-check
     spec:
+      serviceAccountName: dependency-scanner
       # Bypass local cluster DNS forwarding issues by specifying public DNS servers directly
       dnsPolicy: "None"
       dnsConfig:
@@ -66,8 +67,8 @@ spec:
 
       containers:
         - name: scanner
-          # Image location in the local or remote cluster registry
-          image: <YOUR_REGISTRY_IMAGE_PATH> # e.g. 192.168.1.6:5000/dependency-scanner:latest
+          # Image location in your container registry
+          image: <YOUR_REGISTRY_IMAGE_PATH> # e.g. ghcr.io/your-org/dependency-scanner:latest
           imagePullPolicy: Always
 
           securityContext:
@@ -167,6 +168,120 @@ spec:
                 configMapKeyRef:
                   name: dependency-check-config
                   key: MONGO_LOGS_COLLECTION
+            - name: AI_REMEDIATION_COLLECTION
+              valueFrom:
+                configMapKeyRef:
+                  name: dependency-check-config
+                  key: AI_REMEDIATION_COLLECTION
+                  optional: true
+            - name: AI_REMEDIATION_ENABLED
+              valueFrom:
+                configMapKeyRef:
+                  name: dependency-check-config
+                  key: AI_REMEDIATION_ENABLED
+                  optional: true
+            - name: AI_MODEL
+              valueFrom:
+                configMapKeyRef:
+                  name: dependency-check-config
+                  key: AI_MODEL
+                  optional: true
+            - name: AI_FALLBACK_MODEL
+              valueFrom:
+                configMapKeyRef:
+                  name: dependency-check-config
+                  key: AI_FALLBACK_MODEL
+                  optional: true
+            - name: AI_MAX_BUDGET_USD
+              valueFrom:
+                configMapKeyRef:
+                  name: dependency-check-config
+                  key: AI_MAX_BUDGET_USD
+                  optional: true
+            - name: AI_INPUT_COST_PER_1M_USD
+              valueFrom:
+                configMapKeyRef:
+                  name: dependency-check-config
+                  key: AI_INPUT_COST_PER_1M_USD
+                  optional: true
+            - name: AI_OUTPUT_COST_PER_1M_USD
+              valueFrom:
+                configMapKeyRef:
+                  name: dependency-check-config
+                  key: AI_OUTPUT_COST_PER_1M_USD
+                  optional: true
+            - name: AI_MAX_RETRIES
+              valueFrom:
+                configMapKeyRef:
+                  name: dependency-check-config
+                  key: AI_MAX_RETRIES
+                  optional: true
+            - name: AI_MAX_CONCURRENT_JOBS
+              valueFrom:
+                configMapKeyRef:
+                  name: dependency-check-config
+                  key: AI_MAX_CONCURRENT_JOBS
+                  optional: true
+            - name: AI_JOB_TIMEOUT_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: dependency-check-config
+                  key: AI_JOB_TIMEOUT_SECONDS
+                  optional: true
+            - name: AI_JOB_IMAGE
+              valueFrom:
+                configMapKeyRef:
+                  name: dependency-check-config
+                  key: AI_JOB_IMAGE
+                  optional: true
+            - name: AI_JOB_IMAGE_PULL_POLICY
+              valueFrom:
+                configMapKeyRef:
+                  name: dependency-check-config
+                  key: AI_JOB_IMAGE_PULL_POLICY
+                  optional: true
+            - name: AI_JOB_CPU_REQUEST
+              valueFrom:
+                configMapKeyRef:
+                  name: dependency-check-config
+                  key: AI_JOB_CPU_REQUEST
+                  optional: true
+            - name: AI_JOB_CPU_LIMIT
+              valueFrom:
+                configMapKeyRef:
+                  name: dependency-check-config
+                  key: AI_JOB_CPU_LIMIT
+                  optional: true
+            - name: AI_JOB_MEMORY_REQUEST
+              valueFrom:
+                configMapKeyRef:
+                  name: dependency-check-config
+                  key: AI_JOB_MEMORY_REQUEST
+                  optional: true
+            - name: AI_JOB_MEMORY_LIMIT
+              valueFrom:
+                configMapKeyRef:
+                  name: dependency-check-config
+                  key: AI_JOB_MEMORY_LIMIT
+                  optional: true
+            - name: AI_OPENCODE_CONFIGMAP
+              valueFrom:
+                configMapKeyRef:
+                  name: dependency-check-config
+                  key: AI_OPENCODE_CONFIGMAP
+                  optional: true
+            - name: AI_PROVIDER_SECRET
+              valueFrom:
+                configMapKeyRef:
+                  name: dependency-check-config
+                  key: AI_PROVIDER_SECRET
+                  optional: true
+            - name: AI_TRIVY_PVC_NAME
+              valueFrom:
+                configMapKeyRef:
+                  name: dependency-check-config
+                  key: AI_TRIVY_PVC_NAME
+                  optional: true
 
             # Persistent data and cache paths
             - name: DATA_DIR

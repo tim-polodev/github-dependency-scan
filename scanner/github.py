@@ -1,7 +1,11 @@
 """
 scanner.github — GitHub API integration: repository discovery, clone URL generation, and PR lookups.
 """
+import os
+
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 from scanner.config import (
     GITHUB_TOKEN,
@@ -14,16 +18,50 @@ from scanner.config import (
 )
 from scanner.logging_setup import logger
 
-_GITHUB_HEADERS = {
-    "Authorization": f"Bearer {GITHUB_TOKEN}",
-    "Accept": "application/vnd.github+json",
-    "X-GitHub-Api-Version": "2022-11-28"
-}
+_AUTO_REMEDIATION_PREFIXES = (
+    "dependency-check/auto-remediations-",
+    "dependency-check/ai-remediation-",
+)
+
+_github_session = None
+
+
+def create_github_session():
+    """Create a requests.Session configured with retries for transient GitHub errors."""
+    retry = Retry(
+        total=3,
+        connect=3,
+        read=2,
+        status=3,
+        backoff_factor=1.0,
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=frozenset({"GET", "HEAD", "OPTIONS"}),
+    )
+    adapter = HTTPAdapter(max_retries=retry)
+    session = requests.Session()
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
+def get_github_session():
+    """Return a lazily initialized shared GitHub HTTP session with retries."""
+    global _github_session
+    if _github_session is None:
+        _github_session = create_github_session()
+    return _github_session
 
 
 def get_github_headers():
-    """Return the standard GitHub API request headers."""
-    return _GITHUB_HEADERS
+    """Return the standard GitHub API request headers using the active token."""
+    token = os.getenv("GITHUB_TOKEN") or GITHUB_TOKEN
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
 
 
 def find_open_auto_remediation_pr(repo_name, base_branch):
@@ -35,7 +73,7 @@ def find_open_auto_remediation_pr(repo_name, base_branch):
 
     while True:
         try:
-            res = requests.get(
+            res = get_github_session().get(
                 url,
                 headers=headers,
                 params=params,
@@ -56,7 +94,7 @@ def find_open_auto_remediation_pr(repo_name, base_branch):
 
         for pr in page_prs:
             head_ref = (pr.get("head") or {}).get("ref", "")
-            if head_ref.startswith("dependency-check/auto-remediations-"):
+            if head_ref.startswith(_AUTO_REMEDIATION_PREFIXES):
                 return pr
 
         params["page"] += 1
@@ -74,7 +112,7 @@ def fetch_repositories():
         repos = []
         for repo_name in repos_list:
             url = f"https://api.github.com/repos/{repo_name}"
-            res = requests.get(url, headers=headers, timeout=HTTP_TIMEOUT_SECONDS)
+            res = get_github_session().get(url, headers=headers, timeout=HTTP_TIMEOUT_SECONDS)
             if res.status_code == 200:
                 repos.append(res.json())
             else:
@@ -94,7 +132,7 @@ def fetch_repositories():
 
     params = {"per_page": 100, "page": 1, "type": "all"}
     while True:
-        res = requests.get(url, headers=headers, params=params, timeout=HTTP_TIMEOUT_SECONDS)
+        res = get_github_session().get(url, headers=headers, params=params, timeout=HTTP_TIMEOUT_SECONDS)
         if res.status_code != 200:
             logger.error(f"GitHub API Error: {res.status_code} - {res.text}")
             raise Exception("Failed to list GitHub repositories")
@@ -128,6 +166,7 @@ def fetch_repositories():
 def get_auth_clone_url(repo):
     """Generate authenticated URL for cloning private repositories."""
     raw_url = repo['clone_url']
-    if raw_url.startswith("https://github.com/"):
-        return raw_url.replace("https://github.com/", f"https://x-access-token:{GITHUB_TOKEN}@github.com/")
+    token = os.getenv("GITHUB_TOKEN") or GITHUB_TOKEN
+    if token and raw_url.startswith("https://github.com/"):
+        return raw_url.replace("https://github.com/", f"https://x-access-token:{token}@github.com/")
     return raw_url

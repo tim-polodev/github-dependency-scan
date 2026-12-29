@@ -1,0 +1,51 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: opencode-config
+  namespace: dependency-check
+  labels:
+    app.kubernetes.io/name: dependency-check
+data:
+  # Define ANY OpenAI-compatible provider here using {env:VAR_NAME} placeholders.
+  # Reference the chosen model in dependency-check-config as "<provider-id>/<model-id>".
+  # Put the matching API keys into the "ai-provider-secrets" Kubernetes Secret.
+  opencode.json: |
+    {
+      "$schema": "https://opencode.ai/config.json",
+      "provider": {
+        "primary-provider": {
+          "npm": "@ai-sdk/openai-compatible",
+          "name": "Primary OpenAI-Compatible Provider",
+          "options": {
+            "baseURL": "https://api.example-provider.com/v1",
+            "apiKey": "{env:PRIMARY_AI_API_KEY}"
+          },
+          "models": {
+            "your-default-model": {
+              "name": "Default Coding Model",
+              "reasoning": true,
+              "tool_call": true,
+              "limit": {
+                "context": 128000,
+                "output": 16384
+              }
+            }
+          }
+        },
+        "fallback-provider": {
+          "npm": "@ai-sdk/openai-compatible",
+          "name": "Fallback OpenAI-Compatible Provider",
+          "options": {
+            "baseURL": "https://api.example-fallback.com/v1",
+            "apiKey": "{env:FALLBACK_AI_API_KEY}"
+          },
+          "models": {
+            "your-fallback-model": {
+              "name": "Fallback Coding Model",
+              "reasoning": true,
+              "tool_call": true
+            }
+          }
+        }
+      }
+    }
