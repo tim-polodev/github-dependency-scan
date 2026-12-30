@@ -10,12 +10,12 @@ This service runs **Trivy (`trivy fs`)** daily on your GitHub repositories, cach
 * **Split-Privilege Worker Pod**:
   * `initContainer: clone-repo` — holds read-only `GITHUB_TOKEN`, clones repo into a shared `emptyDir`, scrubs credentials from `.git/config`.
   * `initContainer: ai-agent-loop` — runs OpenCode + 3 deterministic verification gates with **no GitHub token, no AWS credentials, and no MongoDB URI**.
-  * `container: pr-publisher` — independently re-verifies diff policy (blocks `.github/workflows/`, `.env*`, secrets, deleted tests, and `.skip`/`@pytest.mark.skip`), pushes branch, opens PR (never blind auto-merge) or `[NEEDS HUMAN]` Issue, logs telemetry to MongoDB, and alerts via SNS.
+  * `container: pr-publisher` — independently re-verifies diff policy (blocks `.github/workflows/`, `.env*`, secrets, deleted tests, and `.skip`/`@pytest.mark.skip`), pushes branch and opens PR on PASS (never blind auto-merge) or skips PR/Issue creation on failure and sends full failure details via SNS email, and logs telemetry to MongoDB.
 * **3 Mandatory Remediation Gates**:
   1. **Trivy Re-scan**: `0` remaining target CVEs and `0` newly introduced HIGH/CRITICAL CVEs.
   2. **Build & Test**: Runs ecosystem build/test commands (`npm ci`/`build`/`test`, `pytest`, `go test`).
   3. **Security & Diff Policy**: Enforces forbidden-path and anti-test-tampering checks plus `gitleaks`.
-* **Provider-Agnostic & Configurable**: No hardcoded AI providers or models. Bring any OpenAI-compatible endpoint via `opencode-config` ConfigMap and `ai-provider-secrets` Secret. Budget cap (`AI_MAX_BUDGET_USD`, default `1.0`), retry limit (`AI_MAX_RETRIES`, default `3`), concurrency (`AI_MAX_CONCURRENT_JOBS`, default `1`), and pod resources are all configurable.
+* **Provider-Agnostic & Configurable**: No hardcoded AI providers or models. Bring any OpenAI-compatible endpoint via `opencode-config` ConfigMap and `ai-provider-secrets` Secret. Token cap (`AI_MAX_TOKENS`, default `500000`), retry limit (`AI_MAX_RETRIES`, default `3`), concurrency (`AI_MAX_CONCURRENT_JOBS`, default `1`), and pod resources are all configurable.
 * **Automated Discovery & Safety Limits**: Skips archived/forked repos by default, enforces subprocess/HTTP timeouts, masks tokens/API keys in logs, and bounds MongoDB execution logs (`MAX_LOG_BUFFER_CHARS`).
 
 ---
@@ -102,9 +102,7 @@ Define one or more OpenAI-compatible providers using `@ai-sdk/openai-compatible`
 | `AI_REMEDIATION_ENABLED` | `false` | Enable Tier-2 OpenCode K8s Jobs |
 | `AI_MODEL` | `""` | Primary model as `<provider-id>/<model-id>` |
 | `AI_FALLBACK_MODEL` | `""` | Optional fallback model on provider/rate-limit errors |
-| `AI_MAX_BUDGET_USD` | `1.0` | Configurable per-repo LLM budget cap (USD) |
-| `AI_INPUT_COST_PER_1M_USD` | `0.27` | Fallback input token pricing if provider omits `cost` |
-| `AI_OUTPUT_COST_PER_1M_USD` | `1.10` | Fallback output token pricing if provider omits `cost` |
+| `AI_MAX_TOKENS` | `500000` | Configurable per-repo LLM token usage cap (input + output) |
 | `AI_MAX_RETRIES` | `3` | Max agent repair attempts per repo |
 | `AI_MAX_CONCURRENT_JOBS` | `1` | Max simultaneous remediation Jobs |
 | `AI_JOB_TIMEOUT_SECONDS` | `900` | `activeDeadlineSeconds` per Job |

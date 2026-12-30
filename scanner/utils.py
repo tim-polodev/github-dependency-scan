@@ -40,16 +40,18 @@ def _default_cmd_timeout():
         return 600
 
 
-def run_cmd(cmd, cwd=None, check=True, capture=True, timeout=None):
-    """Run a subprocess command with timeout and redacted logging."""
+def run_cmd(cmd, cwd=None, check=True, capture=True, timeout=None, env=None):
+    """Run a subprocess command with timeout, optional env, and redacted logging."""
     effective_timeout = _default_cmd_timeout() if timeout is None else timeout
-    safe_cmd = redact_secrets(" ".join(str(part) for part in cmd))
+    safe_cmd_parts = [redact_secrets(str(part)) for part in cmd]
+    safe_cmd = " ".join(safe_cmd_parts)
 
     try:
         if capture:
             res = subprocess.run(
                 cmd,
                 cwd=cwd,
+                env=env,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -62,6 +64,7 @@ def run_cmd(cmd, cwd=None, check=True, capture=True, timeout=None):
             res = subprocess.run(
                 cmd,
                 cwd=cwd,
+                env=env,
                 stdout=None,
                 stderr=None,
                 check=False,
@@ -72,7 +75,7 @@ def run_cmd(cmd, cwd=None, check=True, capture=True, timeout=None):
     except subprocess.TimeoutExpired:
         logger.warning(f"Command timed out after {effective_timeout}s: {safe_cmd}")
         if check:
-            raise
+            raise subprocess.TimeoutExpired(safe_cmd_parts, effective_timeout) from None
         return subprocess.CompletedProcess(
             cmd,
             returncode=124,
@@ -89,9 +92,9 @@ def run_cmd(cmd, cwd=None, check=True, capture=True, timeout=None):
         if check:
             raise subprocess.CalledProcessError(
                 res.returncode,
-                cmd,
-                output=res.stdout if capture else "",
-                stderr=res.stderr if capture else "",
+                safe_cmd_parts,
+                output=stdout_str,
+                stderr=stderr_str,
             )
     return res
 

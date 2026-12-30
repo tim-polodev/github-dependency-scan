@@ -13,7 +13,7 @@ from scanner.config import (
     TRIVY_CACHE_DIR,
     CMD_TIMEOUT_SECONDS,
 )
-from scanner.github import get_auth_clone_url
+from scanner.github import get_git_auth_env
 from scanner.logging_setup import logger
 from scanner.remediation import remediate_and_create_pr
 from scanner.report import parse_report
@@ -26,7 +26,8 @@ _GIT_TIMEOUT_SECONDS = 120
 def scan_repository(repo):
     """Clone, scan with Trivy FS, and parse results of a repository."""
     repo_name = repo['full_name']
-    clone_url = get_auth_clone_url(repo)
+    raw_clone_url = repo['clone_url']
+    git_env = get_git_auth_env()
 
     # Determine directory for cloning
     is_temp_repo = not PRESERVE_REPOS
@@ -44,6 +45,7 @@ def scan_repository(repo):
         if PRESERVE_REPOS and repo_dir_exists:
             logger.info(f"Using preserved repository directory for {repo_name}. Updating...")
             try:
+                run_cmd(["git", "remote", "set-url", "origin", raw_clone_url], cwd=temp_dir, timeout=_GIT_TIMEOUT_SECONDS)
                 run_cmd(["git", "reset", "--hard"], cwd=temp_dir, timeout=_GIT_TIMEOUT_SECONDS)
                 run_cmd(["git", "clean", "-fdx"], cwd=temp_dir, timeout=_GIT_TIMEOUT_SECONDS)
                 run_cmd(["git", "checkout", default_branch], cwd=temp_dir, timeout=_GIT_TIMEOUT_SECONDS)
@@ -51,6 +53,7 @@ def scan_repository(repo):
                     ["git", "fetch", "origin", default_branch, "--depth", "1"],
                     cwd=temp_dir,
                     timeout=_GIT_TIMEOUT_SECONDS,
+                    env=git_env,
                 )
                 run_cmd(
                     ["git", "reset", "--hard", f"origin/{default_branch}"],
@@ -69,8 +72,9 @@ def scan_repository(repo):
             if PRESERVE_REPOS:
                 os.makedirs(os.path.dirname(temp_dir), exist_ok=True)
             run_cmd(
-                ["git", "clone", "--depth", "1", clone_url, temp_dir],
+                ["git", "clone", "--depth", "1", raw_clone_url, temp_dir],
                 timeout=_GIT_TIMEOUT_SECONDS,
+                env=git_env,
             )
 
         logger.info(f"Running Trivy FS scan on {repo_name}...")

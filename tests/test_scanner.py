@@ -140,6 +140,14 @@ def test_run_cmd_timeout_handling(monkeypatch):
     with pytest.raises(subprocess.TimeoutExpired):
         utils.run_cmd(["sleep", "999"], check=True, timeout=1)
 
+    with pytest.raises(subprocess.TimeoutExpired) as exc_info:
+        utils.run_cmd(
+            ["git", "push", "https://x-access-token:ghp_secret_abc@github.com/org/repo.git"],
+            check=True,
+            timeout=1,
+        )
+    assert "ghp_secret_abc" not in str(exc_info.value)
+
 
 def test_validate_node_version_rejects_injection():
     assert remediation.validate_node_version("20") is True
@@ -233,6 +241,47 @@ def test_create_github_session_configures_retries():
     assert https_adapter.max_retries.status >= 3
     assert http_adapter.max_retries.connect >= 3
     assert http_adapter.max_retries.status >= 3
+
+
+def test_github_post_with_connect_retry(monkeypatch):
+    import requests as req
+
+    monkeypatch.setattr(github.time, "sleep", lambda s: None)
+
+    calls = {"connect": 0, "read": 0}
+
+    def fake_post_connect(url, headers=None, json=None, timeout=None):
+        calls["connect"] += 1
+        if calls["connect"] == 1:
+            raise req.exceptions.ConnectTimeout("connect timeout")
+        resp = MagicMock()
+        resp.status_code = 201
+        return resp
+
+    monkeypatch.setattr(github.requests, "post", fake_post_connect)
+    res = github.github_post_with_connect_retry("https://api.github.com/test", json={}, retries=2)
+    assert res.status_code == 201
+    assert calls["connect"] == 2
+
+    def fake_post_read(url, headers=None, json=None, timeout=None):
+        calls["read"] += 1
+        raise req.exceptions.ReadTimeout("read timeout")
+
+    monkeypatch.setattr(github.requests, "post", fake_post_read)
+    with pytest.raises(req.exceptions.ReadTimeout):
+        github.github_post_with_connect_retry("https://api.github.com/test", json={}, retries=2)
+    assert calls["read"] == 1
+
+
+def test_get_git_auth_env_uses_extraheader_without_raw_token(monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_super_secret_token_xyz")
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    env = github.get_git_auth_env({})
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+    assert env["GIT_CONFIG_COUNT"] == "1"
+    assert env["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraheader"
+    assert env["GIT_CONFIG_VALUE_0"].startswith("AUTHORIZATION: basic ")
+    assert "ghp_super_secret_token_xyz" not in env["GIT_CONFIG_VALUE_0"]
 
 
 def test_get_bounded_logs_truncates_and_keeps_tail():

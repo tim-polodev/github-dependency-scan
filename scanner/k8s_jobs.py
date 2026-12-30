@@ -269,15 +269,15 @@ def build_remediation_job_manifest(
                                 {"name": "OPENCODE_CONFIG", "value": "/etc/opencode/opencode.json"},
                                 {"name": "AI_MODEL", "value": config.AI_MODEL},
                                 {"name": "AI_FALLBACK_MODEL", "value": config.AI_FALLBACK_MODEL},
-                                {"name": "AI_MAX_BUDGET_USD", "value": str(config.AI_MAX_BUDGET_USD)},
+                                {"name": "AI_MAX_TOKENS", "value": str(config.AI_MAX_TOKENS)},
                                 {"name": "AI_MAX_RETRIES", "value": str(config.AI_MAX_RETRIES)},
                                 {
-                                    "name": "AI_INPUT_COST_PER_1M_USD",
-                                    "value": str(config.AI_INPUT_COST_PER_1M_USD),
+                                    "name": "AI_JOB_TIMEOUT_SECONDS",
+                                    "value": str(config.AI_JOB_TIMEOUT_SECONDS),
                                 },
                                 {
-                                    "name": "AI_OUTPUT_COST_PER_1M_USD",
-                                    "value": str(config.AI_OUTPUT_COST_PER_1M_USD),
+                                    "name": "FIX_BREAKING_CHANGES",
+                                    "value": str(config.FIX_BREAKING_CHANGES).lower(),
                                 },
                                 {"name": "TRIVY_CACHE_DIR", "value": "/data/trivy-cache"},
                                 {"name": "SEVERITY_THRESHOLD", "value": config.SEVERITY_THRESHOLD},
@@ -362,7 +362,7 @@ def build_remediation_job_manifest(
                                     "name": "AI_REMEDIATION_COLLECTION",
                                     "value": config.AI_REMEDIATION_COLLECTION,
                                 },
-                                {"name": "AI_MAX_BUDGET_USD", "value": str(config.AI_MAX_BUDGET_USD)},
+                                {"name": "AI_MAX_TOKENS", "value": str(config.AI_MAX_TOKENS)},
                             ],
                             "volumeMounts": [
                                 {"name": "workspace", "mountPath": "/workspace"},
@@ -445,7 +445,7 @@ def spawn_ai_remediation_job(repo, findings, tier1_summary=""):
 
         logger.info(
             f"[{repo_name}] Spawned AI remediation Job '{job_name}' in namespace '{ns}' "
-            f"(model={config.AI_MODEL}, budget=${config.AI_MAX_BUDGET_USD:.2f})."
+            f"(model={config.AI_MODEL}, max_tokens={config.AI_MAX_TOKENS})."
         )
         return job_name
     except Exception as e:

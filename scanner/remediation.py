@@ -18,7 +18,13 @@ from scanner.config import (
     HTTP_TIMEOUT_SECONDS,
     TRIVY_CACHE_DIR,
 )
-from scanner.github import find_open_auto_remediation_pr, get_github_headers, get_github_session
+from scanner.github import (
+    find_open_auto_remediation_pr,
+    get_git_auth_env,
+    get_github_headers,
+    get_github_session,
+    github_post_with_connect_retry,
+)
 from scanner.k8s_jobs import spawn_ai_remediation_job
 from scanner.logging_setup import logger
 from scanner.report import parse_trivy_detailed
@@ -238,7 +244,12 @@ def remediate_and_create_pr(repo, temp_dir, report, raw_report_data=None):
 
         # 6. Push to remote
         logger.info(f"[{repo_name}] Pushing branch {branch_name} to remote...")
-        run_cmd(["git", "push", "origin", branch_name], cwd=temp_dir, timeout=_GIT_TIMEOUT_SECONDS)
+        run_cmd(
+            ["git", "push", "origin", branch_name],
+            cwd=temp_dir,
+            timeout=_GIT_TIMEOUT_SECONDS,
+            env=get_git_auth_env(),
+        )
 
         # 7. Create Pull Request via GitHub API
         headers = get_github_headers()
@@ -270,7 +281,7 @@ def remediate_and_create_pr(repo, temp_dir, report, raw_report_data=None):
         }
 
         pulls_url = f"https://api.github.com/repos/{repo_name}/pulls"
-        pr_res = requests.post(
+        pr_res = github_post_with_connect_retry(
             pulls_url,
             headers=headers,
             json=pr_payload,
@@ -315,7 +326,7 @@ def remediate_and_create_pr(repo, temp_dir, report, raw_report_data=None):
                 )
             else:
                 reviewers_url = f"https://api.github.com/repos/{repo_name}/pulls/{pr_number}/requested_reviewers"
-                rev_res = requests.post(
+                rev_res = github_post_with_connect_retry(
                     reviewers_url,
                     headers=headers,
                     json={"reviewers": [author_username]},
@@ -330,7 +341,7 @@ def remediate_and_create_pr(repo, temp_dir, report, raw_report_data=None):
                     )
 
             comments_url = f"https://api.github.com/repos/{repo_name}/issues/{pr_number}/comments"
-            comment_res = requests.post(
+            comment_res = github_post_with_connect_retry(
                 comments_url,
                 headers=headers,
                 json={

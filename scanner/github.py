@@ -1,7 +1,9 @@
 """
 scanner.github — GitHub API integration: repository discovery, clone URL generation, and PR lookups.
 """
+import base64
 import os
+import time
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -50,6 +52,26 @@ def get_github_session():
     if _github_session is None:
         _github_session = create_github_session()
     return _github_session
+
+
+def github_post_with_connect_retry(url, headers=None, json=None, timeout=None, retries=2):
+    """POST to GitHub retrying ONLY on connect errors (never on ReadTimeout or HTTP errors)."""
+    effective_timeout = HTTP_TIMEOUT_SECONDS if timeout is None else timeout
+    for attempt in range(retries + 1):
+        try:
+            return requests.post(
+                url,
+                headers=headers,
+                json=json,
+                timeout=effective_timeout,
+            )
+        except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError) as e:
+            if attempt >= retries:
+                raise
+            logger.warning(
+                f"GitHub POST connect error ({attempt + 1}/{retries}) for {url}: {str(e)}; retrying..."
+            )
+            time.sleep(attempt + 1)
 
 
 def get_github_headers():
@@ -161,6 +183,23 @@ def fetch_repositories():
         )
     logger.info(f"Discovered {len(filtered)} repositories to process")
     return filtered
+
+
+def get_git_auth_env(base_env=None):
+    """Return a copy of env passing GITHUB_TOKEN via GIT_CONFIG_* http.extraHeader."""
+    env = dict(os.environ if base_env is None else base_env)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    token = os.getenv("GITHUB_TOKEN") or GITHUB_TOKEN
+    if token:
+        b64_cred = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+        try:
+            idx = int(env.get("GIT_CONFIG_COUNT", "0"))
+        except ValueError:
+            idx = 0
+        env[f"GIT_CONFIG_KEY_{idx}"] = "http.https://github.com/.extraheader"
+        env[f"GIT_CONFIG_VALUE_{idx}"] = f"AUTHORIZATION: basic {b64_cred}"
+        env["GIT_CONFIG_COUNT"] = str(idx + 1)
+    return env
 
 
 def get_auth_clone_url(repo):

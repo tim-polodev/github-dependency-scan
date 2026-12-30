@@ -200,23 +200,11 @@ spec:
                       name: dependency-check-config
                       key: AI_FALLBACK_MODEL
                       optional: true
-                - name: AI_MAX_BUDGET_USD
+                - name: AI_MAX_TOKENS
                   valueFrom:
                     configMapKeyRef:
                       name: dependency-check-config
-                      key: AI_MAX_BUDGET_USD
-                      optional: true
-                - name: AI_INPUT_COST_PER_1M_USD
-                  valueFrom:
-                    configMapKeyRef:
-                      name: dependency-check-config
-                      key: AI_INPUT_COST_PER_1M_USD
-                      optional: true
-                - name: AI_OUTPUT_COST_PER_1M_USD
-                  valueFrom:
-                    configMapKeyRef:
-                      name: dependency-check-config
-                      key: AI_OUTPUT_COST_PER_1M_USD
+                      key: AI_MAX_TOKENS
                       optional: true
                 - name: AI_MAX_RETRIES
                   valueFrom:

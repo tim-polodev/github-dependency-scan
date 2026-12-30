@@ -66,7 +66,7 @@ def test_build_remediation_job_manifest_split_privilege(monkeypatch):
     monkeypatch.setattr(config, "AI_JOB_IMAGE", "ghcr.io/example/remediator:latest")
     monkeypatch.setattr(config, "AI_MODEL", "custom-provider/model-x")
     monkeypatch.setattr(config, "AI_FALLBACK_MODEL", "backup-provider/model-y")
-    monkeypatch.setattr(config, "AI_MAX_BUDGET_USD", 2.5)
+    monkeypatch.setattr(config, "AI_MAX_TOKENS", 250000)
     monkeypatch.setattr(config, "AI_MAX_RETRIES", 4)
     monkeypatch.setattr(config, "AI_JOB_TIMEOUT_SECONDS", 1200)
     monkeypatch.setattr(config, "AI_JOB_MEMORY_LIMIT", "3Gi")
@@ -94,7 +94,8 @@ def test_build_remediation_job_manifest_split_privilege(monkeypatch):
     env_vals = {e["name"]: e.get("value") for e in agent["env"]}
     assert env_vals["AI_MODEL"] == "custom-provider/model-x"
     assert env_vals["AI_FALLBACK_MODEL"] == "backup-provider/model-y"
-    assert env_vals["AI_MAX_BUDGET_USD"] == "2.5"
+    assert env_vals["AI_MAX_TOKENS"] == "250000"
+    assert env_vals["AI_JOB_TIMEOUT_SECONDS"] == "1200"
     assert env_vals["AI_MAX_RETRIES"] == "4"
 
     publisher = pod_spec["containers"][0]
@@ -160,23 +161,25 @@ def test_check_diff_policy_allows_deps_source_and_env_example(monkeypatch, tmp_p
     assert len(changed) == 3
 
 
-def test_parse_opencode_json_output_reported_and_estimated_cost():
-    jsonl_reported = "\n".join([
+def test_parse_opencode_json_output_counts_tokens():
+    jsonl = "\n".join([
         json.dumps({"type": "text", "part": {"text": "Updated axios to 1.6.0"}}),
-        json.dumps({"type": "step_finish", "part": {"tokens": {"input": 1000, "output": 500}, "cost": 0.042}}),
+        json.dumps({"type": "step_finish", "part": {"tokens": {"input": 1000, "output": 400, "reasoning": 100}, "cost": 0.0}}),
     ])
-    parsed = ai_worker.parse_opencode_json_output(jsonl_reported)
+    parsed = ai_worker.parse_opencode_json_output(jsonl)
     assert parsed["input_tokens"] == 1000
     assert parsed["output_tokens"] == 500
-    assert parsed["estimated_cost_usd"] == 0.042
+    assert parsed["total_tokens"] == 1500
     assert "Updated axios" in parsed["summary"]
 
-    jsonl_fallback = json.dumps({"type": "step_finish", "part": {"tokens": {"input": 1_000_000, "output": 1_000_000}}})
-    parsed2 = ai_worker.parse_opencode_json_output(jsonl_fallback, input_rate_per_1m=0.5, output_rate_per_1m=1.5)
-    assert parsed2["estimated_cost_usd"] == 2.0
+    jsonl_usage = json.dumps({"usage": {"prompt_tokens": 300, "completion_tokens": 200}})
+    parsed2 = ai_worker.parse_opencode_json_output(jsonl_usage)
+    assert parsed2["input_tokens"] == 300
+    assert parsed2["output_tokens"] == 200
+    assert parsed2["total_tokens"] == 500
 
 
-def test_cmd_remediate_switches_to_fallback_and_enforces_budget(monkeypatch, tmp_path):
+def test_cmd_remediate_switches_to_fallback_and_tracks_tokens(monkeypatch, tmp_path):
     ws = tmp_path / "ws"
     repo_dir = ws / "repo"
     repo_dir.mkdir(parents=True)
@@ -192,15 +195,16 @@ def test_cmd_remediate_switches_to_fallback_and_enforces_budget(monkeypatch, tmp
     monkeypatch.setattr(config, "AI_MODEL", "primary/m1")
     monkeypatch.setattr(config, "AI_FALLBACK_MODEL", "fallback/m2")
     monkeypatch.setattr(config, "AI_MAX_RETRIES", 3)
-    monkeypatch.setattr(config, "AI_MAX_BUDGET_USD", 0.50)
+    monkeypatch.setattr(config, "AI_MAX_TOKENS", 1000)
+    monkeypatch.setattr(ai_worker, "_run_tier1_and_refresh_baseline", lambda r, n: None)
 
     seen_models = []
 
-    def fake_opencode(model, prompt, rdir):
+    def fake_opencode(model, prompt, rdir, **kwargs):
         seen_models.append(model)
         if model == "primary/m1":
-            return 1, {"input_tokens": 100, "output_tokens": 0, "estimated_cost_usd": 0.05, "errors": ["rate limit"], "summary": ""}, "429"
-        return 0, {"input_tokens": 200, "output_tokens": 100, "estimated_cost_usd": 0.10, "errors": [], "summary": "Fixed"}, ""
+            return 1, {"input_tokens": 100, "output_tokens": 0, "total_tokens": 100, "errors": ["rate limit"], "summary": ""}, "429"
+        return 0, {"input_tokens": 200, "output_tokens": 100, "total_tokens": 300, "errors": [], "summary": "Fixed"}, ""
 
     monkeypatch.setattr(ai_worker, "_run_opencode_attempt", fake_opencode)
     monkeypatch.setattr(ai_worker, "run_trivy_gate", lambda r, t: (True, "ok"))
@@ -214,7 +218,85 @@ def test_cmd_remediate_switches_to_fallback_and_enforces_budget(monkeypatch, tmp
     assert res["fallback_used"] is True
     assert res["model"] == "fallback/m2"
     assert res["retries"] == 2
-    assert res["estimated_cost_usd"] == 0.15
+    assert res["total_tokens"] == 400
+    assert res["max_tokens"] == 1000
+
+
+def test_cmd_remediate_enforces_token_cap(monkeypatch, tmp_path):
+    ws = tmp_path / "ws"
+    (ws / "repo").mkdir(parents=True)
+    brief = {
+        "repo_name": "org/app",
+        "clone_url": "https://github.com/org/app.git",
+        "default_branch": "main",
+        "findings": [{"cve": "CVE-2025-1", "pkg_name": "pkg", "target": "package.json", "severity": "HIGH"}],
+    }
+    (ws / "brief.json").write_text(json.dumps(brief))
+    monkeypatch.setenv("WORKSPACE_DIR", str(ws))
+    monkeypatch.setattr(config, "AI_MODEL", "primary/m1")
+    monkeypatch.setattr(config, "AI_FALLBACK_MODEL", "")
+    monkeypatch.setattr(config, "AI_MAX_RETRIES", 3)
+    monkeypatch.setattr(config, "AI_MAX_TOKENS", 500)
+    monkeypatch.setattr(ai_worker, "_run_tier1_and_refresh_baseline", lambda r, n: None)
+
+    calls = 0
+
+    def fake_opencode(model, prompt, rdir, **kwargs):
+        nonlocal calls
+        calls += 1
+        return 0, {"input_tokens": 400, "output_tokens": 200, "total_tokens": 600, "errors": [], "summary": ""}, ""
+
+    monkeypatch.setattr(ai_worker, "_run_opencode_attempt", fake_opencode)
+    monkeypatch.setattr(ai_worker, "run_trivy_gate", lambda r, t: (False, "still vulnerable"))
+
+    ai_worker.cmd_remediate()
+    res = json.loads((ws / "result.json").read_text())
+    assert calls == 1
+    assert res["status"] == "FAIL"
+    assert res["total_tokens"] == 600
+    assert "Token cap reached" in res["failure_reason"]
+
+
+def test_cmd_remediate_uses_tier1_baseline_and_respects_deadline(monkeypatch, tmp_path):
+    ws = tmp_path / "ws"
+    (ws / "repo").mkdir(parents=True)
+    brief = {
+        "repo_name": "org/app",
+        "clone_url": "https://github.com/org/app.git",
+        "default_branch": "main",
+        "findings": [{"cve": "CVE-2025-OLD", "pkg_name": "old", "target": "package-lock.json", "severity": "HIGH"}],
+    }
+    (ws / "brief.json").write_text(json.dumps(brief))
+    monkeypatch.setenv("WORKSPACE_DIR", str(ws))
+    monkeypatch.setattr(config, "AI_MODEL", "primary/m1")
+    monkeypatch.setattr(config, "AI_MAX_RETRIES", 3)
+    monkeypatch.setattr(config, "AI_MAX_TOKENS", 50000)
+    monkeypatch.setattr(config, "AI_JOB_TIMEOUT_SECONDS", 120)
+
+    live_findings = [{"cve": "CVE-2025-LIVE", "pkg_name": "live", "target": "package-lock.json", "severity": "CRITICAL"}]
+    monkeypatch.setattr(ai_worker, "_run_tier1_and_refresh_baseline", lambda r, n: live_findings)
+
+    seen_targets = []
+    monkeypatch.setattr(ai_worker, "run_trivy_gate", lambda r, t: (seen_targets.append(t) or True, "ok"))
+    monkeypatch.setattr(ai_worker, "run_build_test_gate", lambda r: (True, "ok"))
+    monkeypatch.setattr(ai_worker, "run_security_diff_gate", lambda r: (True, "ok"))
+    monkeypatch.setattr(
+        ai_worker,
+        "_run_opencode_attempt",
+        lambda m, p, r, **kw: (0, {"input_tokens": 100, "output_tokens": 50, "total_tokens": 150, "errors": [], "summary": "ok"}, ""),
+    )
+
+    ai_worker.cmd_remediate()
+    assert seen_targets == [{("CVE-2025-LIVE", "live", "package-lock.json")}]
+
+    # Verify deadline stops loop cleanly without running opencode
+    monkeypatch.setattr(ai_worker.time, "monotonic", MagicMock(side_effect=[0.0, 200.0]))
+    opencode_mock = MagicMock()
+    monkeypatch.setattr(ai_worker, "_run_opencode_attempt", opencode_mock)
+    ai_worker.cmd_remediate()
+    opencode_mock.assert_not_called()
+    res = json.loads((ws / "result.json").read_text())
+    assert "Wall-clock time budget exhausted" in res["failure_reason"]
 
 
 def test_tier1_hands_off_to_ai_job_when_cves_remain(monkeypatch, tmp_path):
@@ -330,7 +412,7 @@ def test_cmd_publish_skips_self_review_and_requests_other_reviewer(monkeypatch, 
                 resp.text = ""
             return resp
 
-        monkeypatch.setattr(ai_worker.requests, "post", fake_post)
+        monkeypatch.setattr(ai_worker, "github_post_with_connect_retry", fake_post)
         ai_worker.cmd_publish()
 
         review_calls = [c for c in calls if c[0].endswith("/requested_reviewers")]
@@ -358,6 +440,133 @@ def test_log_opencode_event_streams_and_redacts(monkeypatch, caplog):
     joined = "\n".join(rec.message for rec in caplog.records)
     assert "sk-secret-provider-key-999" not in joined
     assert "[opencode] tool=bash:" in joined
-    assert "[opencode] step_finish: in=120 out=45, cost=$0.0123" in joined
+    assert "[opencode] step_finish: in=120 out=45 (step_total=165)" in joined
     assert "[opencode] Updated axios with key ***" in joined
     assert "[opencode] error: rate limit for ***" in joined
+
+
+def test_cmd_publish_on_failure_skips_github_and_sends_sns_email(monkeypatch, tmp_path):
+    ws = tmp_path / "ws"
+    (ws / "repo").mkdir(parents=True)
+    brief = {
+        "repo_name": "org/app",
+        "clone_url": "https://github.com/org/app.git",
+        "default_branch": "main",
+        "findings": [
+            {
+                "cve": "CVE-2025-1234",
+                "severity": "CRITICAL",
+                "pkg_name": "tar",
+                "installed_version": "6.2.1",
+                "fixed_version": "7.5.0",
+                "target": "package-lock.json",
+            }
+        ],
+    }
+    result = {
+        "status": "FAIL",
+        "model": "primary/model-a",
+        "fallback_used": True,
+        "retries": 2,
+        "input_tokens": 12000,
+        "output_tokens": 3000,
+        "total_tokens": 15000,
+        "max_tokens": 500000,
+        "gates": {
+            "trivy_rescan": {"passed": True, "detail": "0 remaining"},
+            "build_and_test": {"passed": False, "detail": "npm test failed"},
+        },
+        "failure_reason": "Gate 2 failed: missing provider",
+        "summary": "Upgraded tar to 7.5.0 but tests failed.",
+    }
+    (ws / "brief.json").write_text(json.dumps(brief))
+    (ws / "result.json").write_text(json.dumps(result))
+
+    monkeypatch.setenv("WORKSPACE_DIR", str(ws))
+    post_mock = MagicMock()
+    run_cmd_mock = MagicMock()
+    audit_records = []
+    sent = {}
+
+    monkeypatch.setattr(ai_worker, "github_post_with_connect_retry", post_mock)
+    monkeypatch.setattr(ai_worker, "run_cmd", run_cmd_mock)
+    monkeypatch.setattr(ai_worker, "save_ai_remediation_record", lambda rec: audit_records.append(rec))
+    monkeypatch.setattr(ai_worker, "close_mongo_client", lambda: None)
+    monkeypatch.setattr(ai_worker, "_send_sns_notification", lambda s, m: sent.update({"subject": s, "message": m}))
+
+    ai_worker.cmd_publish()
+
+    post_mock.assert_not_called()
+    run_cmd_mock.assert_not_called()
+    assert len(audit_records) == 1
+    assert audit_records[0]["status"] == "FAIL"
+    assert audit_records[0]["pr_url"] == ""
+    assert "AI Remediation Failed: org/app" in sent["subject"]
+    msg = sent["message"]
+    assert "No Pull Request or GitHub Issue was created." in msg
+    assert "primary/model-a" in msg
+    assert "15,000 / 500,000 (12,000 in, 3,000 out)" in msg
+    assert "trivy_rescan: PASS - 0 remaining" in msg
+    assert "build_and_test: FAIL - npm test failed" in msg
+    assert "CVE-2025-1234 (CRITICAL)" in msg
+    assert "Gate 2 failed: missing provider" in msg
+    assert "Upgraded tar to 7.5.0" in msg
+
+
+def test_git_push_with_retry_recovers_from_timeout(monkeypatch, tmp_path):
+    monkeypatch.setattr(ai_worker.time, "sleep", lambda s: None)
+    attempts = {"n": 0}
+
+    def fake_run_cmd(cmd, cwd=None, check=True, capture=True, timeout=None, env=None):
+        attempts["n"] += 1
+        assert env is not None and env.get("GIT_TERMINAL_PROMPT") == "0"
+        if attempts["n"] == 1:
+            return subprocess.CompletedProcess(cmd, 124, "", "Command timed out")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(ai_worker, "run_cmd", fake_run_cmd)
+    ai_worker._git_push_with_retry(str(tmp_path), "https://github.com/org/app.git", "HEAD:refs/heads/b", "org/app")
+    assert attempts["n"] == 2
+
+
+def test_cmd_publish_catches_push_error_and_sends_failure_email(monkeypatch, tmp_path):
+    ws = tmp_path / "ws"
+    (ws / "repo").mkdir(parents=True)
+    brief = {
+        "repo_name": "org/app",
+        "clone_url": "https://github.com/org/app.git",
+        "default_branch": "main",
+        "findings": [],
+    }
+    result = {
+        "status": "PASS",
+        "model": "primary/model-a",
+        "retries": 1,
+        "input_tokens": 500,
+        "output_tokens": 200,
+        "total_tokens": 700,
+        "max_tokens": 500000,
+        "summary": "Fixed",
+    }
+    (ws / "brief.json").write_text(json.dumps(brief))
+    (ws / "result.json").write_text(json.dumps(result))
+
+    monkeypatch.setenv("WORKSPACE_DIR", str(ws))
+    monkeypatch.setattr(ai_worker, "check_diff_policy", lambda d: (True, [], ["package.json"]))
+    monkeypatch.setattr(ai_worker, "run_cmd", lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, "", ""))
+    monkeypatch.setattr(
+        ai_worker,
+        "_git_push_with_retry",
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("git push failed after 3 attempts: Command timed out")),
+    )
+    audit_records = []
+    sent = {}
+    monkeypatch.setattr(ai_worker, "save_ai_remediation_record", lambda rec: audit_records.append(rec))
+    monkeypatch.setattr(ai_worker, "close_mongo_client", lambda: None)
+    monkeypatch.setattr(ai_worker, "_send_sns_notification", lambda s, m: sent.update({"subject": s, "message": m}))
+
+    ai_worker.cmd_publish()
+    assert len(audit_records) == 1
+    assert audit_records[0]["status"] == "FAIL"
+    assert "AI Remediation Failed: org/app" in sent["subject"]
+    assert "git push failed after 3 attempts" in sent["message"]

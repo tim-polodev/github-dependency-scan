@@ -64,9 +64,7 @@ FIX_BREAKING_CHANGES = get_env_var("FIX_BREAKING_CHANGES", "false").lower() == "
 AI_REMEDIATION_ENABLED = get_env_var("AI_REMEDIATION_ENABLED", "false").lower() == "true"
 AI_MODEL = get_env_var("AI_MODEL", "")
 AI_FALLBACK_MODEL = get_env_var("AI_FALLBACK_MODEL", "")
-AI_MAX_BUDGET_USD = float(get_env_var("AI_MAX_BUDGET_USD", "1.0"))
-AI_INPUT_COST_PER_1M_USD = float(get_env_var("AI_INPUT_COST_PER_1M_USD", "0.27"))
-AI_OUTPUT_COST_PER_1M_USD = float(get_env_var("AI_OUTPUT_COST_PER_1M_USD", "1.10"))
+AI_MAX_TOKENS = int(get_env_var("AI_MAX_TOKENS", "500000"))
 AI_MAX_RETRIES = int(get_env_var("AI_MAX_RETRIES", "3"))
 AI_MAX_CONCURRENT_JOBS = int(get_env_var("AI_MAX_CONCURRENT_JOBS", "1"))
 AI_JOB_TIMEOUT_SECONDS = int(get_env_var("AI_JOB_TIMEOUT_SECONDS", "900"))

@@ -4,7 +4,7 @@ scanner.ai_worker — Split-privilege worker executed inside ephemeral Kubernete
 Subcommands:
   python3 -m scanner.ai_worker clone     (initContainer: has read GITHUB_TOKEN, scrubs remote URL)
   python3 -m scanner.ai_worker remediate (initContainer: OpenCode agent loop + 3 gates, NO GitHub token)
-  python3 -m scanner.ai_worker publish   (main container: re-checks diff policy, opens PR or Issue, audits)
+  python3 -m scanner.ai_worker publish   (main container: re-checks diff policy, opens PR on PASS or emails failure details via SNS on FAIL, audits)
 """
 import datetime
 import fnmatch
@@ -16,12 +16,17 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 import boto3
 import requests
 
 from scanner import config
-from scanner.github import get_auth_clone_url, get_github_headers, get_github_session
+from scanner.github import (
+    get_git_auth_env,
+    get_github_headers,
+    github_post_with_connect_retry,
+)
 from scanner.k8s_jobs import decode_brief
 from scanner.logging_setup import logger
 from scanner.report import parse_trivy_detailed
@@ -29,7 +34,6 @@ from scanner.storage import close_mongo_client, save_ai_remediation_record
 from scanner.utils import redact_secrets, run_cmd
 
 _GIT_TIMEOUT = 120
-_ISSUE_TITLE_PREFIX = "[NEEDS HUMAN] Security remediation failed:"
 
 _FORBIDDEN_PATH_PATTERNS = (
     ".github/workflows/*",
@@ -102,15 +106,10 @@ def check_diff_policy(repo_dir):
     return (len(violations) == 0, violations, changed_files)
 
 
-def parse_opencode_json_output(raw_output, input_rate_per_1m=None, output_rate_per_1m=None):
-    """Extract token usage, cost, errors, and final assistant text from OpenCode JSONL output."""
-    in_rate = config.AI_INPUT_COST_PER_1M_USD if input_rate_per_1m is None else input_rate_per_1m
-    out_rate = config.AI_OUTPUT_COST_PER_1M_USD if output_rate_per_1m is None else output_rate_per_1m
-
+def parse_opencode_json_output(raw_output):
+    """Extract token usage, errors, and final assistant text from OpenCode JSONL output."""
     input_tokens = 0
     output_tokens = 0
-    reported_cost = 0.0
-    has_reported_cost = False
     summary_parts = []
     errors = []
 
@@ -128,36 +127,26 @@ def parse_opencode_json_output(raw_output, input_rate_per_1m=None, output_rate_p
             err = evt.get("error") or evt.get("message") or str(evt)
             errors.append(redact_secrets(str(err))[:300])
 
-        # Capture token / cost metadata from step_finish or usage objects
+        # Capture token metadata from step_finish or usage objects
         part = evt.get("part") if isinstance(evt.get("part"), dict) else evt
         tokens = part.get("tokens") if isinstance(part.get("tokens"), dict) else None
         if tokens:
             input_tokens += int(tokens.get("input") or 0)
-            output_tokens += int(tokens.get("output") or 0)
+            output_tokens += int(tokens.get("output") or 0) + int(tokens.get("reasoning") or 0)
         elif isinstance(evt.get("usage"), dict):
             input_tokens += int(evt["usage"].get("input_tokens") or evt["usage"].get("prompt_tokens") or 0)
             output_tokens += int(evt["usage"].get("output_tokens") or evt["usage"].get("completion_tokens") or 0)
-
-        cost_val = part.get("cost")
-        if isinstance(cost_val, (int, float)) and cost_val > 0:
-            reported_cost += float(cost_val)
-            has_reported_cost = True
 
         if evt_type == "text":
             txt = part.get("text") if isinstance(part, dict) else evt.get("text")
             if isinstance(txt, str) and txt.strip():
                 summary_parts.append(txt.strip())
 
-    if has_reported_cost:
-        estimated_cost = reported_cost
-    else:
-        estimated_cost = (input_tokens / 1_000_000.0) * in_rate + (output_tokens / 1_000_000.0) * out_rate
-
     summary = "\n".join(summary_parts[-3:])[:2000]
     return {
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
-        "estimated_cost_usd": round(estimated_cost, 6),
+        "total_tokens": input_tokens + output_tokens,
         "errors": errors,
         "summary": redact_secrets(summary),
     }
@@ -325,14 +314,14 @@ def run_security_diff_gate(repo_dir):
 
 
 def _log_opencode_event(raw_line):
-    """Log a concise, secret-redacted progress line for an OpenCode JSONL event."""
+    """Log a concise, secret-redacted progress line and return (input_tokens, output_tokens)."""
     line = (raw_line or "").strip()
     if not line or not line.startswith("{"):
-        return
+        return 0, 0
     try:
         evt = json.loads(line)
     except json.JSONDecodeError:
-        return
+        return 0, 0
 
     evt_type = str(evt.get("type") or "").lower()
     part = evt.get("part") if isinstance(evt.get("part"), dict) else evt
@@ -355,10 +344,9 @@ def _log_opencode_event(raw_line):
     elif evt_type == "step_finish":
         tokens = part.get("tokens") if isinstance(part.get("tokens"), dict) else {}
         in_tok = int(tokens.get("input") or 0)
-        out_tok = int(tokens.get("output") or 0)
-        cost_val = part.get("cost")
-        cost_suffix = f", cost=${float(cost_val):.4f}" if isinstance(cost_val, (int, float)) else ""
-        logger.info(f"[opencode] step_finish: in={in_tok} out={out_tok}{cost_suffix}")
+        out_tok = int(tokens.get("output") or 0) + int(tokens.get("reasoning") or 0)
+        logger.info(f"[opencode] step_finish: in={in_tok} out={out_tok} (step_total={in_tok + out_tok})")
+        return in_tok, out_tok
     elif evt_type == "text":
         txt = part.get("text") if isinstance(part, dict) else evt.get("text")
         if isinstance(txt, str) and txt.strip():
@@ -367,9 +355,21 @@ def _log_opencode_event(raw_line):
     elif evt_type == "error":
         err = evt.get("error") or evt.get("message") or str(evt)
         logger.warning(f"[opencode] error: {redact_secrets(str(err))[:200]}")
+    return 0, 0
 
 
-def _run_opencode_attempt(model, prompt, repo_dir):
+def _terminate_process(proc):
+    try:
+        proc.terminate()
+        proc.wait(timeout=5)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _run_opencode_attempt(model, prompt, repo_dir, timeout_seconds=None, max_tokens=None):
     """Invoke OpenCode CLI in standalone non-interactive JSON mode with live progress logging."""
     cmd = [
         "opencode", "run",
@@ -380,7 +380,7 @@ def _run_opencode_attempt(model, prompt, repo_dir):
         "--auto",
         prompt,
     ]
-    timeout = config.CMD_TIMEOUT_SECONDS
+    timeout = timeout_seconds if timeout_seconds is not None else config.CMD_TIMEOUT_SECONDS
     proc = subprocess.Popen(
         cmd,
         cwd=repo_dir,
@@ -413,25 +413,29 @@ def _run_opencode_attempt(model, prompt, repo_dir):
         nonlocal timed_out
         timed_out = True
         logger.warning(f"[opencode] Process timed out after {timeout}s; terminating...")
-        try:
-            proc.terminate()
-            proc.wait(timeout=5)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+        _terminate_process(proc)
 
     timer = threading.Timer(timeout, _on_timeout)
     timer.daemon = True
     timer.start()
 
     stdout_lines = []
+    attempt_tokens = 0
+    token_cap_hit = False
     try:
         if proc.stdout:
             for line in proc.stdout:
                 stdout_lines.append(line)
-                _log_opencode_event(line)
+                in_tok, out_tok = _log_opencode_event(line)
+                attempt_tokens += in_tok + out_tok
+                if max_tokens and max_tokens > 0 and attempt_tokens >= max_tokens:
+                    token_cap_hit = True
+                    logger.warning(
+                        f"[opencode] Token cap reached during attempt "
+                        f"({attempt_tokens} >= {max_tokens}); stopping attempt."
+                    )
+                    _terminate_process(proc)
+                    break
         proc.wait()
     finally:
         timer.cancel()
@@ -440,8 +444,57 @@ def _run_opencode_attempt(model, prompt, repo_dir):
     parsed = parse_opencode_json_output("".join(stdout_lines))
     if timed_out:
         return 124, parsed, "OpenCode timed out"
+    if token_cap_hit:
+        return 0, parsed, "Token cap reached"
     stderr_text = "".join(stderr_chunks)
     return proc.returncode, parsed, redact_secrets(stderr_text[:1500])
+
+
+def _run_tier1_and_refresh_baseline(repo_dir, repo_name):
+    """Run Tier-1 deterministic fixes inside worker workspace and re-scan with Trivy.
+
+    Returns list of remaining HIGH/CRITICAL findings, or None if Trivy/cache unavailable.
+    """
+    if os.path.isfile(os.path.join(repo_dir, "requirements.txt")) and shutil.which("pip-audit"):
+        logger.info(f"[{repo_name}] Applying Tier-1 pip-audit --fix inside worker workspace...")
+        run_cmd(
+            ["pip-audit", "-r", "requirements.txt", "--fix"],
+            cwd=repo_dir,
+            check=False,
+            timeout=180,
+        )
+
+    if os.path.isfile(os.path.join(repo_dir, "package.json")) and shutil.which("npm"):
+        npm_cmd = ["npm", "audit", "fix"]
+        if config.FIX_BREAKING_CHANGES:
+            npm_cmd.append("--force")
+        logger.info(f"[{repo_name}] Applying Tier-1 {' '.join(npm_cmd)} inside worker workspace...")
+        run_cmd(npm_cmd, cwd=repo_dir, check=False, timeout=240)
+
+    if not shutil.which("trivy") or not os.path.isdir(config.TRIVY_CACHE_DIR):
+        return None
+
+    cache_dir = _get_writable_trivy_cache()
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        out_file = os.path.join(tmp_dir, "trivy-baseline.json")
+        cmd = [
+            "trivy", "fs",
+            "--scanners", "vuln",
+            "--format", "json",
+            "--output", out_file,
+            "--cache-dir", cache_dir,
+            "--skip-db-update",
+            "--quiet",
+            "--skip-dirs", "node_modules,.venv,venv,dist,build,.git,.scanner_venv",
+            "--skip-files", "*.tar,*.tar.gz,*.tgz,*.zip",
+            repo_dir,
+        ]
+        run_cmd(cmd, capture=False, timeout=config.CMD_TIMEOUT_SECONDS)
+        if not os.path.exists(out_file):
+            return None
+        with open(out_file, "r") as f:
+            report_data = json.load(f)
+        return parse_trivy_detailed(report_data, min_severity="HIGH")
 
 
 # ── Subcommand 1: clone ───────────────────────────────────────────────────────
@@ -455,21 +508,18 @@ def cmd_clone():
 
     brief = decode_brief(b64_payload)
     raw_clone_url = brief["clone_url"]
-    auth_clone_url = get_auth_clone_url({"clone_url": raw_clone_url})
 
     if os.path.exists(repo_dir):
         shutil.rmtree(repo_dir)
 
     logger.info(f"[{brief['repo_name']}] Cloning repository into shared workspace...")
     run_cmd(
-        ["git", "clone", "--depth", "1", "--branch", brief["default_branch"], auth_clone_url, repo_dir],
+        ["git", "clone", "--depth", "1", "--branch", brief["default_branch"], raw_clone_url, repo_dir],
         timeout=_GIT_TIMEOUT,
+        env=get_git_auth_env(),
     )
     sha_res = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_dir, timeout=_GIT_TIMEOUT)
     brief["base_sha"] = sha_res.stdout.strip()
-
-    # Scrub credentials from .git/config before the unprivileged AI container runs
-    run_cmd(["git", "remote", "set-url", "origin", raw_clone_url], cwd=repo_dir, timeout=_GIT_TIMEOUT)
 
     with open(brief_path, "w") as f:
         json.dump(brief, f, indent=2)
@@ -484,45 +534,105 @@ def cmd_remediate():
         brief = json.load(f)
 
     repo_name = brief["repo_name"]
-    target_cves = {
-        (item.get("cve", ""), item.get("pkg_name", ""), item.get("target", ""))
-        for item in (brief.get("findings") or [])
-    }
-
     primary_model = config.AI_MODEL
     fallback_model = config.AI_FALLBACK_MODEL
     max_retries = max(1, config.AI_MAX_RETRIES)
-    max_budget = config.AI_MAX_BUDGET_USD
+    max_tokens = config.AI_MAX_TOKENS
+    deadline = time.monotonic() + max(120, config.AI_JOB_TIMEOUT_SECONDS - 180)
 
     active_model = primary_model
     fallback_used = False
     total_input_tokens = 0
     total_output_tokens = 0
-    total_cost_usd = 0.0
     attempts = 0
     feedback = ""
     last_summary = ""
     gates = {}
     status = "FAIL"
 
+    # Align worker workspace with Tier-1 deterministic fixes before snapshotting target_cves
+    live_findings = _run_tier1_and_refresh_baseline(repo_dir, repo_name)
+    if live_findings is not None:
+        prompt_brief = dict(brief, findings=live_findings)
+        target_cves = {
+            (item.get("cve", ""), item.get("pkg_name", ""), item.get("target", ""))
+            for item in live_findings
+        }
+        logger.info(
+            f"[{repo_name}] Post-Tier-1 baseline in worker workspace: "
+            f"{len(live_findings)} HIGH/CRITICAL CVEs remaining."
+        )
+    else:
+        prompt_brief = brief
+        target_cves = {
+            (item.get("cve", ""), item.get("pkg_name", ""), item.get("target", ""))
+            for item in (brief.get("findings") or [])
+        }
+
+    # Short-circuit if Tier-1 alone cleared every HIGH/CRITICAL vulnerability
+    if live_findings is not None and not target_cves:
+        g1_ok, g1_msg = run_trivy_gate(repo_dir, target_cves)
+        g2_ok, g2_msg = run_build_test_gate(repo_dir) if g1_ok else (False, "Skipped (Gate 1 failed).")
+        g3_ok, g3_msg = run_security_diff_gate(repo_dir) if (g1_ok and g2_ok) else (False, "Skipped (prior gate failed).")
+        gates = {
+            "trivy_rescan": {"passed": g1_ok, "detail": redact_secrets(g1_msg)[:1000]},
+            "build_and_test": {"passed": g2_ok, "detail": redact_secrets(g2_msg)[:1000]},
+            "security_and_diff": {"passed": g3_ok, "detail": redact_secrets(g3_msg)[:1000]},
+        }
+        if g1_ok and g2_ok and g3_ok:
+            status = "PASS"
+            last_summary = "Resolved by Tier-1 deterministic audit fix inside worker."
+            logger.info(f"[{repo_name}] Tier-1 cleared all HIGH/CRITICAL CVEs and passed all 3 gates.")
+        else:
+            feedback = (
+                f"Gate 1 (Trivy): {'PASS' if g1_ok else 'FAIL'} - {g1_msg}\n"
+                f"Gate 2 (Build/Test): {'PASS' if g2_ok else 'FAIL'} - {g2_msg}\n"
+                f"Gate 3 (Security/Diff): {'PASS' if g3_ok else 'FAIL'} - {g3_msg}"
+            )
+
     for attempt in range(1, max_retries + 1):
-        if total_cost_usd >= max_budget:
-            feedback = f"Budget cap reached (${total_cost_usd:.4f} >= ${max_budget:.2f})."
+        if status == "PASS":
+            break
+
+        total_tokens = total_input_tokens + total_output_tokens
+        if max_tokens > 0 and total_tokens >= max_tokens:
+            feedback = f"Token cap reached ({total_tokens:,} >= {max_tokens:,})."
             logger.warning(f"[{repo_name}] {feedback}")
             break
 
-        attempts = attempt
-        prompt = build_remediation_prompt(brief, feedback=feedback, attempt=attempt, max_retries=max_retries)
-        logger.info(f"[{repo_name}] AI attempt {attempt}/{max_retries} using model={active_model}...")
+        remaining_sec = deadline - time.monotonic()
+        if remaining_sec < 60:
+            note = (
+                f"Wall-clock time budget exhausted ({int(remaining_sec)}s left before publisher margin); "
+                f"stopping so pr-publisher can finish."
+            )
+            logger.warning(f"[{repo_name}] {note}")
+            feedback = f"{feedback}\n{note}".strip() if feedback else note
+            break
 
-        rc, parsed, stderr_tail = _run_opencode_attempt(active_model, prompt, repo_dir)
+        attempt_timeout = max(60, int(remaining_sec - 30))
+        remaining_tokens = max(1, max_tokens - total_tokens) if max_tokens > 0 else None
+
+        attempts = attempt
+        prompt = build_remediation_prompt(prompt_brief, feedback=feedback, attempt=attempt, max_retries=max_retries)
+        logger.info(
+            f"[{repo_name}] AI attempt {attempt}/{max_retries} using model={active_model} "
+            f"(timeout={attempt_timeout}s, remaining_tokens={remaining_tokens or 'unlimited'})..."
+        )
+
+        rc, parsed, stderr_tail = _run_opencode_attempt(
+            active_model,
+            prompt,
+            repo_dir,
+            timeout_seconds=attempt_timeout,
+            max_tokens=remaining_tokens,
+        )
         total_input_tokens += parsed["input_tokens"]
         total_output_tokens += parsed["output_tokens"]
-        total_cost_usd += parsed["estimated_cost_usd"]
         if parsed["summary"]:
             last_summary = parsed["summary"]
 
-        if (rc != 0 or parsed["errors"]) and not fallback_used and fallback_model:
+        if (rc != 0 or parsed["errors"]) and not fallback_used and fallback_model and rc != 124:
             logger.warning(
                 f"[{repo_name}] Primary model '{active_model}' failed (rc={rc}); "
                 f"switching to fallback '{fallback_model}'."
@@ -560,6 +670,7 @@ def cmd_remediate():
         )
         logger.warning(f"[{repo_name}] Attempt {attempt} failed gates:\n{feedback[:600]}")
 
+    total_tokens = total_input_tokens + total_output_tokens
     result = {
         "repo_name": repo_name,
         "status": status,
@@ -569,8 +680,8 @@ def cmd_remediate():
         "retries": attempts,
         "input_tokens": total_input_tokens,
         "output_tokens": total_output_tokens,
-        "estimated_cost_usd": round(total_cost_usd, 6),
-        "max_budget_usd": max_budget,
+        "total_tokens": total_tokens,
+        "max_tokens": max_tokens,
         "summary": last_summary,
         "failure_reason": "" if status == "PASS" else redact_secrets(feedback)[:2000],
         "gates": gates,
@@ -579,7 +690,7 @@ def cmd_remediate():
         json.dump(result, f, indent=2)
     logger.info(
         f"[{repo_name}] Remediation finished: status={status}, retries={attempts}, "
-        f"cost=${total_cost_usd:.4f}/${max_budget:.2f}."
+        f"tokens={total_tokens:,}/{max_tokens:,} ({total_input_tokens:,} in, {total_output_tokens:,} out)."
     )
 
 
@@ -596,25 +707,75 @@ def _send_sns_notification(subject, message):
         logger.warning(f"Failed to publish SNS notification: {str(e)}")
 
 
-def _find_open_escalation_issue(repo_name, headers):
-    url = f"https://api.github.com/repos/{repo_name}/issues"
-    try:
-        res = get_github_session().get(
-            url,
-            headers=headers,
-            params={"state": "open", "per_page": 100},
-            timeout=config.HTTP_TIMEOUT_SECONDS,
+def _build_failure_email_body(repo_name, brief, result, in_tok, out_tok, total_tok, max_tok):
+    lines = [
+        f"AI auto-remediation failed for repository: {repo_name}",
+        "No Pull Request or GitHub Issue was created.",
+        "",
+        "Details:",
+        f"- Status: {result.get('status') or 'FAIL'}",
+        f"- Model: {result.get('model') or 'unknown'} (fallback used: {result.get('fallback_used', False)})",
+        f"- Retries: {result.get('retries', 0)}",
+        f"- Tokens: {total_tok:,} / {max_tok:,} ({in_tok:,} in, {out_tok:,} out)",
+    ]
+
+    gates = result.get("gates") or {}
+    if gates:
+        lines.append("")
+        lines.append("Verification Gates:")
+        for name, gate in gates.items():
+            state = "PASS" if gate.get("passed") else "FAIL"
+            detail = (gate.get("detail") or "").strip()
+            lines.append(f"- {name}: {state}" + (f" - {detail}" if detail else ""))
+
+    findings = brief.get("findings") or []
+    if findings:
+        lines.append("")
+        lines.append(f"Target Vulnerabilities ({len(findings)}):")
+        for item in findings[:25]:
+            cve = item.get("cve") or "N/A"
+            sev = item.get("severity") or "UNKNOWN"
+            pkg = item.get("pkg_name") or "unknown"
+            ver = item.get("installed_version") or ""
+            fix = item.get("fixed_version") or "N/A"
+            tgt = item.get("target") or ""
+            lines.append(f"- {cve} ({sev}): {pkg}@{ver} -> fixed in {fix} ({tgt})")
+        if len(findings) > 25:
+            lines.append(f"- ... and {len(findings) - 25} more")
+
+    lines.append("")
+    lines.append("Failure Reason:")
+    lines.append(result.get("failure_reason") or "Unknown failure")
+
+    summary = (result.get("summary") or "").strip()
+    if summary:
+        lines.append("")
+        lines.append("Agent Summary:")
+        lines.append(summary[:2000])
+
+    return "\n".join(lines)
+
+
+def _git_push_with_retry(repo_dir, remote_url, refspec, repo_name, retries=3, timeout=90):
+    """Push a branch via GIT_CONFIG_* extraheader auth with retries on transient errors."""
+    last_err = ""
+    for attempt in range(1, retries + 1):
+        res = run_cmd(
+            ["git", "push", remote_url, refspec],
+            cwd=repo_dir,
+            check=False,
+            timeout=timeout,
+            env=get_git_auth_env(),
         )
-        if res.status_code != 200:
-            return None
-        for issue in res.json():
-            if "pull_request" in issue:
-                continue
-            if (issue.get("title") or "").startswith(_ISSUE_TITLE_PREFIX):
-                return issue
-    except Exception:
-        pass
-    return None
+        if res.returncode == 0:
+            return
+        last_err = redact_secrets((res.stderr or res.stdout or f"exit code {res.returncode}")[:500])
+        if attempt < retries:
+            logger.warning(
+                f"[{repo_name}] git push attempt {attempt}/{retries} failed ({last_err}); retrying..."
+            )
+            time.sleep(3 * attempt)
+    raise RuntimeError(f"git push failed after {retries} attempts: {last_err}")
 
 
 def cmd_publish():
@@ -628,7 +789,6 @@ def cmd_publish():
     default_branch = brief.get("default_branch", "main")
     headers = get_github_headers()
     pr_url = ""
-    issue_url = ""
 
     # Defense-in-depth: independently re-verify diff policy before pushing
     if result.get("status") == "PASS":
@@ -641,127 +801,117 @@ def cmd_publish():
             )
 
     if result.get("status") == "PASS":
-        timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H%M%S")
-        branch_name = f"dependency-check/ai-remediation-{timestamp}"
-        auth_url = get_auth_clone_url({"clone_url": brief["clone_url"]})
+        try:
+            timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H%M%S")
+            branch_name = f"dependency-check/ai-remediation-{timestamp}"
 
-        run_cmd(["git", "config", "user.name", "Dependency-Check AI Bot"], cwd=repo_dir, timeout=_GIT_TIMEOUT)
-        run_cmd(
-            ["git", "config", "user.email", "dependency-check-bot@users.noreply.github.com"],
-            cwd=repo_dir,
-            timeout=_GIT_TIMEOUT,
-        )
-        run_cmd(["git", "checkout", "-b", branch_name], cwd=repo_dir, timeout=_GIT_TIMEOUT)
-        run_cmd(["git", "add", "-A"], cwd=repo_dir, timeout=_GIT_TIMEOUT)
-        run_cmd(
-            ["git", "commit", "-m", "security: AI-remediated high/critical dependency vulnerabilities"],
-            cwd=repo_dir,
-            timeout=_GIT_TIMEOUT,
-        )
-        run_cmd(["git", "push", auth_url, f"HEAD:refs/heads/{branch_name}"], cwd=repo_dir, timeout=_GIT_TIMEOUT)
-
-        cve_rows = "\n".join(
-            f"| {item['cve']} | {item['severity']} | `{item['pkg_name']}@{item['installed_version']}` | "
-            f"`{item['fixed_version'] or 'N/A'}` | `{item['target']}` |"
-            for item in (brief.get("findings") or [])
-        )
-        gates = result.get("gates") or {}
-        gate_lines = "\n".join(
-            f"- {'✅' if g.get('passed') else '❌'} **{name}**: {g.get('detail', '')}"
-            for name, g in gates.items()
-        )
-        pr_body = (
-            "Automated Pull Request generated by the sandboxed OpenCode AI remediation worker.\n\n"
-            "### Addressed Vulnerabilities\n"
-            "| CVE | Severity | Package | Fixed In | Target |\n"
-            "| --- | --- | --- | --- | --- |\n"
-            f"{cve_rows}\n\n"
-            "### Verification Gates\n"
-            f"{gate_lines}\n\n"
-            "### Agent Summary\n"
-            f"{result.get('summary') or 'No summary returned.'}\n\n"
-            "### Telemetry\n"
-            f"- Model: `{result.get('model')}` (fallback used: `{result.get('fallback_used')}`)\n"
-            f"- Retries: `{result.get('retries')}` | Tokens: `{result.get('input_tokens')}` in / "
-            f"`{result.get('output_tokens')}` out | Est. cost: `${result.get('estimated_cost_usd', 0):.4f}` "
-            f"(cap: `${result.get('max_budget_usd', 0):.2f}`)\n\n"
-            "Please review all changes carefully before merging."
-        )
-        pr_res = requests.post(
-            f"https://api.github.com/repos/{repo_name}/pulls",
-            headers=headers,
-            json={
-                "title": "security: AI-remediated high/critical vulnerabilities",
-                "head": branch_name,
-                "base": default_branch,
-                "body": pr_body,
-            },
-            timeout=config.HTTP_TIMEOUT_SECONDS,
-        )
-        if pr_res.status_code == 201:
-            pr_data = pr_res.json()
-            pr_url = pr_data.get("html_url", "")
-            pr_number = pr_data.get("number")
-            pr_author = (pr_data.get("user") or {}).get("login")
-            logger.info(f"[{repo_name}] Opened AI remediation PR #{pr_number}: {pr_url}")
-
-            reviewer = brief.get("owner_login")
-            if reviewer and pr_number:
-                if pr_author and reviewer.lower() == pr_author.lower():
-                    logger.info(
-                        f"[{repo_name}] Skipping reviewer assignment for {reviewer} "
-                        f"(same user as PR author)."
-                    )
-                else:
-                    rev_res = requests.post(
-                        f"https://api.github.com/repos/{repo_name}/pulls/{pr_number}/requested_reviewers",
-                        headers=headers,
-                        json={"reviewers": [reviewer]},
-                        timeout=config.HTTP_TIMEOUT_SECONDS,
-                    )
-                    if rev_res.status_code != 201:
-                        logger.warning(
-                            f"[{repo_name}] Failed to assign reviewer {reviewer}: "
-                            f"{rev_res.status_code} - {rev_res.text}"
-                        )
-        else:
-            logger.error(f"[{repo_name}] Failed to open PR: {pr_res.status_code} - {pr_res.text}")
-            result["status"] = "FAIL"
-            result["failure_reason"] = f"PR creation failed: {pr_res.status_code}"
-
-    if result.get("status") != "PASS":
-        existing = _find_open_escalation_issue(repo_name, headers)
-        if existing:
-            issue_url = existing.get("html_url", "")
-            logger.info(f"[{repo_name}] Escalation issue already open: {issue_url}")
-        else:
-            issue_body = (
-                "The automated AI remediation worker could not resolve all HIGH/CRITICAL "
-                "vulnerabilities safely within configured limits.\n\n"
-                f"### Details\n"
-                f"- Model: `{result.get('model')}` (fallback used: `{result.get('fallback_used')}`)\n"
-                f"- Retries: `{result.get('retries')}` | Est. cost: "
-                f"`${result.get('estimated_cost_usd', 0):.4f}` / `${result.get('max_budget_usd', 0):.2f}`\n\n"
-                "### Failure Reason / Last Gate Output\n"
-                f"```\n{result.get('failure_reason') or 'Unknown failure'}\n```"
+            run_cmd(["git", "config", "user.name", "Dependency-Check AI Bot"], cwd=repo_dir, timeout=_GIT_TIMEOUT)
+            run_cmd(
+                ["git", "config", "user.email", "dependency-check-bot@users.noreply.github.com"],
+                cwd=repo_dir,
+                timeout=_GIT_TIMEOUT,
             )
-            issue_res = requests.post(
-                f"https://api.github.com/repos/{repo_name}/issues",
+            run_cmd(["git", "checkout", "-b", branch_name], cwd=repo_dir, timeout=_GIT_TIMEOUT)
+            run_cmd(["git", "add", "-A"], cwd=repo_dir, timeout=_GIT_TIMEOUT)
+            run_cmd(
+                ["git", "commit", "-m", "security: AI-remediated high/critical dependency vulnerabilities"],
+                cwd=repo_dir,
+                timeout=_GIT_TIMEOUT,
+            )
+            _git_push_with_retry(
+                repo_dir,
+                brief["clone_url"],
+                f"HEAD:refs/heads/{branch_name}",
+                repo_name,
+            )
+
+            cve_rows = "\n".join(
+                f"| {item['cve']} | {item['severity']} | `{item['pkg_name']}@{item['installed_version']}` | "
+                f"`{item['fixed_version'] or 'N/A'}` | `{item['target']}` |"
+                for item in (brief.get("findings") or [])
+            )
+            gates = result.get("gates") or {}
+            gate_lines = "\n".join(
+                f"- {'✅' if g.get('passed') else '❌'} **{name}**: {g.get('detail', '')}"
+                for name, g in gates.items()
+            )
+            in_tok = int(result.get("input_tokens") or 0)
+            out_tok = int(result.get("output_tokens") or 0)
+            total_tok = int(result.get("total_tokens") or (in_tok + out_tok))
+            max_tok = int(result.get("max_tokens") or config.AI_MAX_TOKENS)
+            pr_body = (
+                "Automated Pull Request generated by the sandboxed OpenCode AI remediation worker.\n\n"
+                "### Addressed Vulnerabilities\n"
+                "| CVE | Severity | Package | Fixed In | Target |\n"
+                "| --- | --- | --- | --- | --- |\n"
+                f"{cve_rows}\n\n"
+                "### Verification Gates\n"
+                f"{gate_lines}\n\n"
+                "### Agent Summary\n"
+                f"{result.get('summary') or 'No summary returned.'}\n\n"
+                "### Telemetry\n"
+                f"- Model: `{result.get('model')}` (fallback used: `{result.get('fallback_used')}`)\n"
+                f"- Retries: `{result.get('retries')}` | Tokens: `{total_tok:,}` / `{max_tok:,}` "
+                f"(`{in_tok:,}` in / `{out_tok:,}` out)\n\n"
+                "Please review all changes carefully before merging."
+            )
+            pr_res = github_post_with_connect_retry(
+                f"https://api.github.com/repos/{repo_name}/pulls",
                 headers=headers,
                 json={
-                    "title": f"{_ISSUE_TITLE_PREFIX} {repo_name}",
-                    "body": issue_body,
-                    "labels": ["security", "needs-human"],
+                    "title": "security: AI-remediated high/critical vulnerabilities",
+                    "head": branch_name,
+                    "base": default_branch,
+                    "body": pr_body,
                 },
                 timeout=config.HTTP_TIMEOUT_SECONDS,
             )
-            if issue_res.status_code == 201:
-                issue_url = issue_res.json().get("html_url", "")
-                logger.info(f"[{repo_name}] Opened escalation issue: {issue_url}")
+            if pr_res.status_code == 201:
+                pr_data = pr_res.json()
+                pr_url = pr_data.get("html_url", "")
+                pr_number = pr_data.get("number")
+                pr_author = (pr_data.get("user") or {}).get("login")
+                logger.info(f"[{repo_name}] Opened AI remediation PR #{pr_number}: {pr_url}")
+
+                reviewer = brief.get("owner_login")
+                if reviewer and pr_number:
+                    if pr_author and reviewer.lower() == pr_author.lower():
+                        logger.info(
+                            f"[{repo_name}] Skipping reviewer assignment for {reviewer} "
+                            f"(same user as PR author)."
+                        )
+                    else:
+                        rev_res = github_post_with_connect_retry(
+                            f"https://api.github.com/repos/{repo_name}/pulls/{pr_number}/requested_reviewers",
+                            headers=headers,
+                            json={"reviewers": [reviewer]},
+                            timeout=config.HTTP_TIMEOUT_SECONDS,
+                        )
+                        if rev_res.status_code != 201:
+                            logger.warning(
+                                f"[{repo_name}] Failed to assign reviewer {reviewer}: "
+                                f"{rev_res.status_code} - {rev_res.text}"
+                            )
             else:
-                logger.warning(
-                    f"[{repo_name}] Failed to open escalation issue: {issue_res.status_code} - {issue_res.text}"
-                )
+                logger.error(f"[{repo_name}] Failed to open PR: {pr_res.status_code} - {pr_res.text}")
+                result["status"] = "FAIL"
+                result["failure_reason"] = f"PR creation failed: {pr_res.status_code}"
+        except Exception as e:
+            safe_err = redact_secrets(str(e))
+            logger.error(f"[{repo_name}] Publisher error: {safe_err}")
+            result["status"] = "FAIL"
+            result["failure_reason"] = f"Publisher error: {safe_err}"
+
+    in_tok = int(result.get("input_tokens") or 0)
+    out_tok = int(result.get("output_tokens") or 0)
+    total_tok = int(result.get("total_tokens") or (in_tok + out_tok))
+    max_tok = int(result.get("max_tokens") or config.AI_MAX_TOKENS)
+
+    if result.get("status") != "PASS":
+        logger.info(
+            f"[{repo_name}] AI remediation failed; skipping PR/Issue creation "
+            f"and sending details via SNS email."
+        )
 
     audit_record = {
         "repo_name": repo_name,
@@ -770,12 +920,11 @@ def cmd_publish():
         "model": result.get("model"),
         "fallback_used": result.get("fallback_used", False),
         "retries": result.get("retries", 0),
-        "input_tokens": result.get("input_tokens", 0),
-        "output_tokens": result.get("output_tokens", 0),
-        "estimated_cost_usd": result.get("estimated_cost_usd", 0.0),
-        "max_budget_usd": result.get("max_budget_usd", config.AI_MAX_BUDGET_USD),
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "total_tokens": total_tok,
+        "max_tokens": max_tok,
         "pr_url": pr_url,
-        "issue_url": issue_url,
         "summary": (result.get("summary") or result.get("failure_reason") or "")[:500],
     }
     try:
@@ -786,12 +935,12 @@ def cmd_publish():
     if pr_url:
         _send_sns_notification(
             f"[Security] AI Remediation PR Opened: {repo_name}",
-            f"PR: {pr_url}\nModel: {result.get('model')}\nCost: ${result.get('estimated_cost_usd', 0):.4f}",
+            f"PR: {pr_url}\nModel: {result.get('model')}\nTokens: {total_tok:,} / {max_tok:,} ({in_tok:,} in, {out_tok:,} out)",
         )
-    elif issue_url:
+    else:
         _send_sns_notification(
-            f"[Security] AI Remediation Needs Human: {repo_name}",
-            f"Issue: {issue_url}\nReason: {(result.get('failure_reason') or '')[:500]}",
+            f"[Security] AI Remediation Failed: {repo_name}",
+            _build_failure_email_body(repo_name, brief, result, in_tok, out_tok, total_tok, max_tok),
         )
 
 
