@@ -1,10 +1,30 @@
 import logging
+import re
 from typing import Optional
-from pymongo import MongoClient
+from pymongo import ASCENDING, DESCENDING, MongoClient
 from pymongo.errors import ServerSelectionTimeoutError, ConnectionFailure
 from api.config import settings
 
 logger = logging.getLogger(__name__)
+
+_URI_CREDS_RE = re.compile(r"(mongodb(?:\+srv)?://)([^:@/\s]+):([^@/\s]+)@")
+
+
+def redact_mongo_uri(uri: str) -> str:
+    """Mask username/password credentials in a MongoDB connection URI."""
+    return _URI_CREDS_RE.sub(r"\1***:***@", uri or "")
+
+
+def ensure_indexes(database) -> None:
+    """Create idempotent read-performance indexes for dashboard queries."""
+    try:
+        database["scan_results"].create_index([("repo_name", ASCENDING), ("timestamp", DESCENDING)])
+        database["scan_results"].create_index([("timestamp", DESCENDING)])
+        database["execution_logs"].create_index([("start_time", DESCENDING)])
+        database["ai_remediations"].create_index([("timestamp", DESCENDING)])
+        database["ai_remediations"].create_index([("repo_name", ASCENDING), ("timestamp", DESCENDING)])
+    except Exception as e:
+        logger.warning(f"Failed to ensure MongoDB indexes: {e}")
 
 
 class MongoDB:
@@ -16,7 +36,7 @@ class MongoDB:
     def connect(cls) -> MongoClient:
         """Initialize MongoDB connection pool."""
         try:
-            logger.info(f"Connecting to MongoDB: {settings.MONGODB_URI}")
+            logger.info(f"Connecting to MongoDB: {redact_mongo_uri(settings.MONGODB_URI)}")
             cls.client = MongoClient(
                 settings.MONGODB_URI,
                 minPoolSize=1,
@@ -27,6 +47,7 @@ class MongoDB:
             )
             # Verify connection
             cls.client.admin.command('ping')
+            ensure_indexes(cls.client.get_default_database())
             logger.info("MongoDB connection established successfully")
             return cls.client
         except (ServerSelectionTimeoutError, ConnectionFailure) as e:

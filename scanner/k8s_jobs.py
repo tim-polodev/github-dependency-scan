@@ -12,10 +12,12 @@ import json
 import os
 import re
 
+import boto3
 import requests
 
 from scanner import config
 from scanner.logging_setup import logger
+from scanner.storage import has_ai_remediation_record, save_ai_remediation_record
 
 _SA_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 _SA_CA_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
@@ -25,6 +27,8 @@ _K8S_API_HOST = "https://kubernetes.default.svc"
 _LABEL_APP = "dependency-check"
 _LABEL_COMPONENT = "ai-remediator"
 _LABEL_REPO = "dependency-check/repo"
+_ANNOTATION_REPO_NAME = "dependency-check/repo-name"
+_ANNOTATION_OOM_REPORTED = "dependency-check/oom-reported"
 
 _NON_RFC1123_RE = re.compile(r"[^a-z0-9-]+")
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -185,6 +189,44 @@ def build_remediation_job_manifest(
             "memory": config.AI_JOB_MEMORY_LIMIT,
         },
     }
+    agent_env = [
+        {"name": "WORKSPACE_DIR", "value": "/workspace"},
+        {"name": "OPENCODE_CONFIG", "value": "/etc/opencode/opencode.json"},
+        {"name": "AI_MODEL", "value": config.AI_MODEL},
+        {"name": "AI_FALLBACK_MODEL", "value": config.AI_FALLBACK_MODEL},
+        {"name": "AI_MAX_TOKENS", "value": str(config.AI_MAX_TOKENS)},
+        {"name": "AI_MAX_RETRIES", "value": str(config.AI_MAX_RETRIES)},
+        {
+            "name": "AI_JOB_TIMEOUT_SECONDS",
+            "value": str(config.AI_JOB_TIMEOUT_SECONDS),
+        },
+        {
+            "name": "AI_IGNORE_UNFIXED",
+            "value": str(config.AI_IGNORE_UNFIXED).lower(),
+        },
+        {
+            "name": "AI_JOB_NODE_MAX_OLD_SPACE_MB",
+            "value": str(config.AI_JOB_NODE_MAX_OLD_SPACE_MB),
+        },
+        {
+            "name": "FIX_BREAKING_CHANGES",
+            "value": str(config.FIX_BREAKING_CHANGES).lower(),
+        },
+        {"name": "TRIVY_CACHE_DIR", "value": "/data/trivy-cache"},
+        {"name": "SEVERITY_THRESHOLD", "value": config.SEVERITY_THRESHOLD},
+        {"name": "PIP_NO_CACHE_DIR", "value": "1"},
+        {"name": "NPM_CONFIG_CACHE", "value": "/tmp/.npm"},
+        {"name": "HOME", "value": "/tmp/home"},
+        {"name": "XDG_CONFIG_HOME", "value": "/tmp/home/.config"},
+        {"name": "XDG_DATA_HOME", "value": "/tmp/home/.local/share"},
+    ]
+    if config.AI_JOB_NODE_MAX_OLD_SPACE_MB > 0:
+        agent_env.append(
+            {
+                "name": "NODE_OPTIONS",
+                "value": f"--max-old-space-size={config.AI_JOB_NODE_MAX_OLD_SPACE_MB}",
+            }
+        )
 
     return {
         "apiVersion": "batch/v1",
@@ -197,11 +239,14 @@ def build_remediation_job_manifest(
                 "app.kubernetes.io/component": _LABEL_COMPONENT,
                 _LABEL_REPO: repo_label,
             },
+            "annotations": {
+                _ANNOTATION_REPO_NAME: repo_name,
+            },
         },
         "spec": {
             "activeDeadlineSeconds": config.AI_JOB_TIMEOUT_SECONDS,
             "backoffLimit": 0,
-            "ttlSecondsAfterFinished": 3600,
+            "ttlSecondsAfterFinished": 93600,
             "template": {
                 "metadata": {
                     "labels": {
@@ -264,29 +309,7 @@ def build_remediation_job_manifest(
                                     }
                                 }
                             ],
-                            "env": [
-                                {"name": "WORKSPACE_DIR", "value": "/workspace"},
-                                {"name": "OPENCODE_CONFIG", "value": "/etc/opencode/opencode.json"},
-                                {"name": "AI_MODEL", "value": config.AI_MODEL},
-                                {"name": "AI_FALLBACK_MODEL", "value": config.AI_FALLBACK_MODEL},
-                                {"name": "AI_MAX_TOKENS", "value": str(config.AI_MAX_TOKENS)},
-                                {"name": "AI_MAX_RETRIES", "value": str(config.AI_MAX_RETRIES)},
-                                {
-                                    "name": "AI_JOB_TIMEOUT_SECONDS",
-                                    "value": str(config.AI_JOB_TIMEOUT_SECONDS),
-                                },
-                                {
-                                    "name": "FIX_BREAKING_CHANGES",
-                                    "value": str(config.FIX_BREAKING_CHANGES).lower(),
-                                },
-                                {"name": "TRIVY_CACHE_DIR", "value": "/data/trivy-cache"},
-                                {"name": "SEVERITY_THRESHOLD", "value": config.SEVERITY_THRESHOLD},
-                                {"name": "PIP_NO_CACHE_DIR", "value": "1"},
-                                {"name": "NPM_CONFIG_CACHE", "value": "/tmp/.npm"},
-                                {"name": "HOME", "value": "/tmp/home"},
-                                {"name": "XDG_CONFIG_HOME", "value": "/tmp/home/.config"},
-                                {"name": "XDG_DATA_HOME", "value": "/tmp/home/.local/share"},
-                            ],
+                            "env": agent_env,
                             "volumeMounts": [
                                 {"name": "workspace", "mountPath": "/workspace"},
                                 {
@@ -316,6 +339,7 @@ def build_remediation_job_manifest(
                             },
                             "env": [
                                 {"name": "WORKSPACE_DIR", "value": "/workspace"},
+                                {"name": "JOB_NAME", "value": job_name},
                                 {
                                     "name": "GITHUB_TOKEN",
                                     "valueFrom": {
@@ -370,7 +394,7 @@ def build_remediation_job_manifest(
                         }
                     ],
                     "volumes": [
-                        {"name": "workspace", "emptyDir": {"sizeLimit": "2Gi"}},
+                        {"name": "workspace", "emptyDir": {"sizeLimit": "4Gi"}},
                         {
                             "name": "opencode-config",
                             "configMap": {"name": config.AI_OPENCODE_CONFIGMAP},
@@ -451,3 +475,218 @@ def spawn_ai_remediation_job(repo, findings, tier1_summary=""):
     except Exception as e:
         logger.error(f"[{repo_name}] Error spawning AI remediation Job: {str(e)}")
         return None
+
+
+def _parse_iso_dt(value):
+    if not value:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _is_job_failed(job):
+    status = job.get("status") or {}
+    if (status.get("failed") or 0) > 0:
+        return True
+    return any(
+        c.get("type") == "Failed" and c.get("status") == "True"
+        for c in (status.get("conditions") or [])
+    )
+
+
+def _find_oomkilled_container(pods):
+    """Inspect pods of a failed Job; return (pod_name, container_name, terminated) or None.
+
+    Returns None immediately if pr-publisher already exited 0 (audit/SNS already handled).
+    """
+    found = None
+    for pod in pods or []:
+        status = pod.get("status") or {}
+        pod_name = (pod.get("metadata") or {}).get("name") or "unknown"
+        for cs in status.get("containerStatuses") or []:
+            term = ((cs.get("state") or {}).get("terminated")) or {}
+            if cs.get("name") == "pr-publisher" and term.get("exitCode") == 0:
+                return None
+
+        if found is None:
+            for cs in list(status.get("initContainerStatuses") or []) + list(
+                status.get("containerStatuses") or []
+            ):
+                for state_key in ("state", "lastState"):
+                    term = ((cs.get(state_key) or {}).get("terminated")) or {}
+                    if term.get("reason") == "OOMKilled" or term.get("exitCode") == 137:
+                        found = (pod_name, cs.get("name") or "unknown", term)
+                        break
+                if found is not None:
+                    break
+    return found
+
+
+def _resolve_container_memory_limit(job, container_name):
+    pod_spec = (((job.get("spec") or {}).get("template") or {}).get("spec")) or {}
+    for c in list(pod_spec.get("initContainers") or []) + list(pod_spec.get("containers") or []):
+        if c.get("name") == container_name:
+            mem = (((c.get("resources") or {}).get("limits")) or {}).get("memory")
+            if mem:
+                return mem
+    return config.AI_JOB_MEMORY_LIMIT
+
+
+def _patch_job_annotation(ns, job_name, headers, verify, key, value):
+    url = f"{_K8S_API_HOST}/apis/batch/v1/namespaces/{ns}/jobs/{job_name}"
+    patch_headers = dict(headers)
+    patch_headers["Content-Type"] = "application/merge-patch+json"
+    body = {"metadata": {"annotations": {key: value}}}
+    try:
+        res = requests.patch(
+            url,
+            headers=patch_headers,
+            json=body,
+            verify=verify,
+            timeout=config.HTTP_TIMEOUT_SECONDS,
+        )
+        if not (200 <= res.status_code < 300):
+            logger.warning(
+                f"Failed to annotate AI remediation Job '{job_name}' ({key}={value}): "
+                f"{res.status_code} - {res.text}"
+            )
+    except Exception as e:
+        logger.warning(f"Error annotating AI remediation Job '{job_name}': {str(e)}")
+
+
+def _send_oom_sns_alert(repo_name, job_name, pod_name, container_name, mem_limit):
+    topic_arn = config.AWS_SNS_TOPIC_ARN
+    if not topic_arn or not os.getenv("AWS_ACCESS_KEY_ID"):
+        return
+    subject = f"[Security] AI Remediation OOMKilled: {repo_name}"[:100]
+    message = (
+        f"AI auto-remediation Job was terminated by OOMKilled before pr-publisher could run.\n\n"
+        f"Details:\n"
+        f"- Repository: {repo_name}\n"
+        f"- Job: {job_name}\n"
+        f"- Pod: {pod_name}\n"
+        f"- Container: {container_name}\n"
+        f"- Exit Code: 137 (OOMKilled)\n"
+        f"- Memory Limit: {mem_limit}\n\n"
+        f"Hint: Increase AI_JOB_MEMORY_LIMIT or lower AI_JOB_NODE_MAX_OLD_SPACE_MB "
+        f"(keep NODE_OPTIONS ~1Gi below the container limit).\n"
+    )
+    try:
+        client = boto3.client("sns", region_name=config.AWS_REGION)
+        client.publish(TopicArn=topic_arn, Subject=subject, Message=message[:200000])
+    except Exception as e:
+        logger.warning(f"[{repo_name}] Failed to publish OOMKilled SNS notification: {str(e)}")
+
+
+def reconcile_oomkilled_remediation_jobs(namespace=None):
+    """Detect failed AI remediation Jobs terminated by OOMKilled and emit audit + SNS alerts.
+
+    Returns a list of newly reported audit records.
+    """
+    if not config.AI_REMEDIATION_ENABLED:
+        return []
+
+    try:
+        headers, verify = _in_cluster_auth()
+    except RuntimeError:
+        return []
+
+    ns = namespace or resolve_namespace()
+    selector = f"app.kubernetes.io/component={_LABEL_COMPONENT}"
+    jobs_url = f"{_K8S_API_HOST}/apis/batch/v1/namespaces/{ns}/jobs"
+    res = requests.get(
+        jobs_url,
+        headers=headers,
+        params={"labelSelector": selector},
+        verify=verify,
+        timeout=config.HTTP_TIMEOUT_SECONDS,
+    )
+    if res.status_code != 200:
+        logger.warning(
+            f"Failed to list AI remediation Jobs for OOM reconciliation: "
+            f"{res.status_code} - {res.text}"
+        )
+        return []
+
+    reported = []
+    pods_url = f"{_K8S_API_HOST}/api/v1/namespaces/{ns}/pods"
+    for job in (res.json() or {}).get("items") or []:
+        if not _is_job_failed(job):
+            continue
+        meta = job.get("metadata") or {}
+        annotations = meta.get("annotations") or {}
+        if annotations.get(_ANNOTATION_OOM_REPORTED) == "true":
+            continue
+
+        job_name = meta.get("name") or ""
+        if not job_name:
+            continue
+
+        if has_ai_remediation_record(job_name):
+            _patch_job_annotation(ns, job_name, headers, verify, _ANNOTATION_OOM_REPORTED, "true")
+            continue
+
+        pods_res = requests.get(
+            pods_url,
+            headers=headers,
+            params={"labelSelector": f"job-name={job_name}"},
+            verify=verify,
+            timeout=config.HTTP_TIMEOUT_SECONDS,
+        )
+        if pods_res.status_code != 200:
+            logger.warning(
+                f"Failed to list Pods for OOM reconciliation (job={job_name}): "
+                f"{pods_res.status_code} - {pods_res.text}"
+            )
+            return reported
+
+        oom = _find_oomkilled_container((pods_res.json() or {}).get("items") or [])
+        if oom is None:
+            continue
+
+        pod_name, container_name, term = oom
+        labels = meta.get("labels") or {}
+        repo_name = annotations.get(_ANNOTATION_REPO_NAME) or labels.get(_LABEL_REPO) or job_name
+        mem_limit = _resolve_container_memory_limit(job, container_name)
+
+        now_dt = datetime.datetime.now(datetime.timezone.utc)
+        start_dt = _parse_iso_dt((job.get("status") or {}).get("startTime"))
+        end_dt = _parse_iso_dt(term.get("finishedAt")) or now_dt
+        duration_seconds = (
+            round(max(0.0, (end_dt - start_dt).total_seconds()), 1) if start_dt else 0.0
+        )
+
+        record = {
+            "repo_name": repo_name,
+            "job_name": job_name,
+            "timestamp": now_dt.isoformat().replace("+00:00", "Z"),
+            "status": "FAIL",
+            "model": config.AI_MODEL,
+            "fallback_used": False,
+            "retries": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "max_tokens": config.AI_MAX_TOKENS,
+            "duration_seconds": duration_seconds,
+            "target_cve_count": 0,
+            "gates": {},
+            "pr_url": "",
+            "summary": "",
+            "failure_reason": (
+                f"Container '{container_name}' was OOMKilled (exitCode=137, "
+                f"memory limit={mem_limit}) in pod '{pod_name}' before pr-publisher could run."
+            ),
+        }
+        save_ai_remediation_record(record)
+        _send_oom_sns_alert(repo_name, job_name, pod_name, container_name, mem_limit)
+        _patch_job_annotation(ns, job_name, headers, verify, _ANNOTATION_OOM_REPORTED, "true")
+        reported.append(record)
+        logger.info(
+            f"[{repo_name}] Reconciled OOMKilled AI remediation Job '{job_name}' "
+            f"(pod={pod_name}, container={container_name}, limit={mem_limit})."
+        )
+
+    return reported

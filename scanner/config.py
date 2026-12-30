@@ -75,6 +75,8 @@ AI_JOB_CPU_REQUEST = get_env_var("AI_JOB_CPU_REQUEST", "250m")
 AI_JOB_CPU_LIMIT = get_env_var("AI_JOB_CPU_LIMIT", "1000m")
 AI_JOB_MEMORY_REQUEST = get_env_var("AI_JOB_MEMORY_REQUEST", "512Mi")
 AI_JOB_MEMORY_LIMIT = get_env_var("AI_JOB_MEMORY_LIMIT", "2Gi")
+AI_JOB_NODE_MAX_OLD_SPACE_MB = int(get_env_var("AI_JOB_NODE_MAX_OLD_SPACE_MB", "1280"))
+AI_IGNORE_UNFIXED = get_env_var("AI_IGNORE_UNFIXED", "true").lower() == "true"
 AI_OPENCODE_CONFIGMAP = get_env_var("AI_OPENCODE_CONFIGMAP", "opencode-config")
 AI_PROVIDER_SECRET = get_env_var("AI_PROVIDER_SECRET", "ai-provider-secrets")
 AI_TRIVY_PVC_NAME = get_env_var("AI_TRIVY_PVC_NAME", "dependency-check-nvd-cache")

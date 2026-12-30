@@ -38,6 +38,15 @@ def close_mongo_client():
         _mongo_client = None
 
 
+def _compute_duration_seconds(start_time, end_dt):
+    """Compute elapsed seconds between ISO start_time and end_dt, returning 0.0 on parse error."""
+    try:
+        start_dt = datetime.datetime.fromisoformat(str(start_time).replace("Z", "+00:00"))
+        return round(max(0.0, (end_dt - start_dt).total_seconds()), 1)
+    except Exception:
+        return 0.0
+
+
 def save_to_mongodb(result):
     """Save scan results to MongoDB if MONGO_URI is configured."""
     if not MONGO_URI:
@@ -53,7 +62,8 @@ def save_to_mongodb(result):
             "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
             "total_vulnerabilities": len(result["findings"]),
             "severity_breakdown": result["severity_breakdown"],
-            "findings": result["findings"]
+            "findings": result["findings"],
+            "remediation": result.get("remediation") or {},
         }
 
         collection.insert_one(doc)
@@ -62,8 +72,8 @@ def save_to_mongodb(result):
         logger.error(f"Failed to save report to MongoDB for {result['repo_name']}: {str(e)}")
 
 
-def save_execution_logs(start_time, status):
-    """Save bounded execution logs to MongoDB if MONGO_URI is configured."""
+def save_execution_logs(start_time, status, summary=None):
+    """Save bounded execution logs and optional summary metrics to MongoDB if MONGO_URI is configured."""
     if not MONGO_URI:
         return
 
@@ -77,14 +87,31 @@ def save_execution_logs(start_time, status):
             "job_id": f"job_{now.strftime('%Y%m%d_%H%M%S')}",
             "start_time": start_time,
             "end_time": now.isoformat().replace("+00:00", "Z"),
+            "duration_seconds": _compute_duration_seconds(start_time, now),
             "status": status,
             "logs": get_bounded_logs(MAX_LOG_BUFFER_CHARS),
         }
+        if isinstance(summary, dict):
+            doc.update(summary)
 
         collection.insert_one(doc)
         print(f"Execution logs successfully saved to MongoDB (Collection: {MONGO_LOGS_COLLECTION}).")
     except Exception as e:
         print(f"Failed to save execution logs to MongoDB: {str(e)}", file=sys.stderr)
+
+
+def has_ai_remediation_record(job_name):
+    """Return True if an AI remediation audit record already exists for job_name."""
+    if not MONGO_URI or not job_name:
+        return False
+
+    try:
+        client = _get_mongo_client()
+        collection = client[MONGO_DB][AI_REMEDIATION_COLLECTION]
+        return collection.find_one({"job_name": job_name}, {"_id": 1}) is not None
+    except Exception as e:
+        logger.warning(f"Failed to check existing AI remediation record for job '{job_name}': {str(e)}")
+        return False
 
 
 def save_ai_remediation_record(record):

@@ -292,3 +292,43 @@ def test_get_bounded_logs_truncates_and_keeps_tail():
     assert len(bounded) <= 120
     assert "truncated" in bounded
     assert bounded.endswith("TAIL_END")
+
+
+def test_storage_persists_remediation_and_execution_summary(monkeypatch):
+    from scanner import storage
+
+    inserted = {}
+
+    class DummyCollection:
+        def insert_one(self, doc):
+            inserted[self.name] = doc
+
+        def __init__(self, name):
+            self.name = name
+
+    class DummyClient:
+        def __getitem__(self, db_name):
+            return {
+                storage.MONGO_COLLECTION: DummyCollection("scan_results"),
+                storage.MONGO_LOGS_COLLECTION: DummyCollection("execution_logs"),
+            }
+
+    monkeypatch.setattr(storage, "MONGO_URI", "mongodb://example:27017/db")
+    monkeypatch.setattr(storage, "_get_mongo_client", lambda: DummyClient())
+
+    storage.save_to_mongodb({
+        "repo_name": "org/app",
+        "findings": [{"cve": "CVE-1"}],
+        "severity_breakdown": {"HIGH": 1},
+        "remediation": {"action": "ai_job_spawned", "job_name": "ai-fix-app"},
+    })
+    assert inserted["scan_results"]["remediation"]["action"] == "ai_job_spawned"
+
+    storage.save_execution_logs(
+        "2026-12-30T00:00:00Z",
+        "SUCCESS",
+        summary={"repos_scanned": 3, "repos_vulnerable": 1, "total_vulnerabilities": 2, "ai_jobs_spawned": 1},
+    )
+    assert inserted["execution_logs"]["repos_scanned"] == 3
+    assert inserted["execution_logs"]["ai_jobs_spawned"] == 1
+    assert isinstance(inserted["execution_logs"]["duration_seconds"], float)

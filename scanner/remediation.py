@@ -87,8 +87,9 @@ def filter_remediation_files(porcelain_output):
     return matched
 
 
-def _rescan_remaining_detailed(repo_dir):
+def _rescan_remaining_detailed(repo_dir, ignore_unfixed=None):
     """Re-scan repo_dir with Trivy FS and return remaining HIGH/CRITICAL detailed findings."""
+    ignore = config.AI_IGNORE_UNFIXED if ignore_unfixed is None else ignore_unfixed
     with tempfile.TemporaryDirectory() as tmp_dir:
         report_file = os.path.join(tmp_dir, "trivy-rescan.json")
         cmd = [
@@ -108,7 +109,7 @@ def _rescan_remaining_detailed(repo_dir):
             return None
         with open(report_file, "r") as f:
             rescan_data = json.load(f)
-        return parse_trivy_detailed(rescan_data, min_severity="HIGH")
+        return parse_trivy_detailed(rescan_data, min_severity="HIGH", ignore_unfixed=ignore)
 
 
 # ── Main remediation entry point ──────────────────────────────────────────────
@@ -157,17 +158,17 @@ def remediate_and_create_pr(repo, temp_dir, report, raw_report_data=None):
                 f"running npm audit fix with container Node 22 runtime."
             )
         npm_cmd = ["npm", "audit", "fix"]
+        if os.path.isfile(os.path.join(temp_dir, "package-lock.json")):
+            npm_cmd.append("--package-lock-only")
         if FIX_BREAKING_CHANGES:
-            logger.info(f"[{repo_name}] Found package.json. Running npm audit fix --force...")
             npm_cmd.append("--force")
-            tier1_actions.append("npm audit fix --force")
-        else:
-            logger.info(f"[{repo_name}] Found package.json. Running npm audit fix...")
-            tier1_actions.append("npm audit fix")
+        npm_cmd_str = " ".join(npm_cmd)
+        logger.info(f"[{repo_name}] Found package.json. Running {npm_cmd_str}...")
+        tier1_actions.append(npm_cmd_str)
         try:
             run_cmd(npm_cmd, cwd=temp_dir, check=False, timeout=CMD_TIMEOUT_SECONDS)
         except Exception as e:
-            logger.error(f"[{repo_name}] Failed to run npm audit fix: {str(e)}")
+            logger.error(f"[{repo_name}] Failed to run {npm_cmd_str}: {str(e)}")
 
     # 3. Check if allowed dependency/lock files changed
     try:
@@ -186,7 +187,11 @@ def remediate_and_create_pr(repo, temp_dir, report, raw_report_data=None):
             except Exception as e:
                 logger.warning(f"[{repo_name}] Tier-1 Trivy re-scan failed: {str(e)}")
             if remaining is None and raw_report_data is not None:
-                remaining = parse_trivy_detailed(raw_report_data, min_severity="HIGH")
+                remaining = parse_trivy_detailed(
+                    raw_report_data,
+                    min_severity="HIGH",
+                    ignore_unfixed=config.AI_IGNORE_UNFIXED,
+                )
 
             if remaining:
                 summary = (

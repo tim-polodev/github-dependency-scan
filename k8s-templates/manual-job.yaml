@@ -83,7 +83,7 @@ spec:
               memory: "256Mi"
               cpu: "200m"
             limits:
-              memory: "768Mi"
+              memory: "1Gi"
               cpu: "1000m"
 
           env:
@@ -252,6 +252,18 @@ spec:
                   name: dependency-check-config
                   key: AI_JOB_MEMORY_LIMIT
                   optional: true
+            - name: AI_JOB_NODE_MAX_OLD_SPACE_MB
+              valueFrom:
+                configMapKeyRef:
+                  name: dependency-check-config
+                  key: AI_JOB_NODE_MAX_OLD_SPACE_MB
+                  optional: true
+            - name: AI_IGNORE_UNFIXED
+              valueFrom:
+                configMapKeyRef:
+                  name: dependency-check-config
+                  key: AI_IGNORE_UNFIXED
+                  optional: true
             - name: AI_OPENCODE_CONFIGMAP
               valueFrom:
                 configMapKeyRef:
@@ -280,6 +292,8 @@ spec:
               value: "1"
             - name: NPM_CONFIG_CACHE
               value: "/tmp/.npm"
+            - name: NODE_OPTIONS
+              value: "--max-old-space-size=384"
 
           volumeMounts:
             - name: nvd-database-cache

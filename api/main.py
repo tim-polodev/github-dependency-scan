@@ -85,13 +85,14 @@ def create_app() -> FastAPI:
             raise
     
     # Import and include routes
-    from api.routes import health, scans, vulnerabilities, remediation, statistics
+    from api.routes import health, scans, vulnerabilities, remediation, statistics, grafana
     
     app.include_router(health.router)
     app.include_router(scans.router, prefix="/api/v1")
     app.include_router(vulnerabilities.router, prefix="/api/v1")
     app.include_router(remediation.router, prefix="/api/v1")
     app.include_router(statistics.router, prefix="/api/v1")
+    app.include_router(grafana.router, prefix="/api/v1/grafana", tags=["grafana"])
     
     return app
 

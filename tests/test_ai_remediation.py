@@ -290,7 +290,7 @@ def test_cmd_remediate_uses_tier1_baseline_and_respects_deadline(monkeypatch, tm
     assert seen_targets == [{("CVE-2025-LIVE", "live", "package-lock.json")}]
 
     # Verify deadline stops loop cleanly without running opencode
-    monkeypatch.setattr(ai_worker.time, "monotonic", MagicMock(side_effect=[0.0, 200.0]))
+    monkeypatch.setattr(ai_worker.time, "monotonic", MagicMock(side_effect=[0.0, 200.0, 201.0]))
     opencode_mock = MagicMock()
     monkeypatch.setattr(ai_worker, "_run_opencode_attempt", opencode_mock)
     ai_worker.cmd_remediate()
@@ -570,3 +570,283 @@ def test_cmd_publish_catches_push_error_and_sends_failure_email(monkeypatch, tmp
     assert audit_records[0]["status"] == "FAIL"
     assert "AI Remediation Failed: org/app" in sent["subject"]
     assert "git push failed after 3 attempts" in sent["message"]
+
+
+def test_parse_trivy_detailed_ignore_unfixed():
+    raw = {
+        "Results": [
+            {
+                "Target": "package-lock.json",
+                "Vulnerabilities": [
+                    {
+                        "VulnerabilityID": "CVE-2025-FIX",
+                        "PkgName": "axios",
+                        "InstalledVersion": "0.21.1",
+                        "FixedVersion": "1.6.0",
+                        "Severity": "HIGH",
+                    },
+                    {
+                        "VulnerabilityID": "CVE-2025-NOFIX",
+                        "PkgName": "legacy-lib",
+                        "InstalledVersion": "1.0.0",
+                        "FixedVersion": "   ",
+                        "Severity": "CRITICAL",
+                    },
+                ],
+            }
+        ]
+    }
+    all_items = report.parse_trivy_detailed(raw, min_severity="HIGH", ignore_unfixed=False)
+    fixable_items = report.parse_trivy_detailed(raw, min_severity="HIGH", ignore_unfixed=True)
+    assert [i["cve"] for i in all_items] == ["CVE-2025-FIX", "CVE-2025-NOFIX"]
+    assert [i["cve"] for i in fixable_items] == ["CVE-2025-FIX"]
+
+
+def test_build_remediation_job_manifest_memory_and_audit_fields(monkeypatch):
+    monkeypatch.setattr(config, "AI_JOB_IMAGE", "ghcr.io/example/remediator:latest")
+    monkeypatch.setattr(config, "AI_JOB_MEMORY_LIMIT", "4Gi")
+    monkeypatch.setattr(config, "AI_JOB_NODE_MAX_OLD_SPACE_MB", 2560)
+    monkeypatch.setattr(config, "AI_IGNORE_UNFIXED", True)
+
+    manifest = k8s_jobs.build_remediation_job_manifest(
+        {"full_name": "org/app", "clone_url": "https://github.com/org/app.git", "default_branch": "main"},
+        [],
+        namespace="security-ns",
+        timestamp="20261230120000",
+    )
+    assert manifest["metadata"]["annotations"]["dependency-check/repo-name"] == "org/app"
+    assert manifest["spec"]["ttlSecondsAfterFinished"] == 93600
+
+    pod_spec = manifest["spec"]["template"]["spec"]
+    volumes = {v["name"]: v for v in pod_spec["volumes"]}
+    assert volumes["workspace"]["emptyDir"]["sizeLimit"] == "4Gi"
+
+    init_map = {c["name"]: c for c in pod_spec["initContainers"]}
+    agent_env = {e["name"]: e.get("value") for e in init_map["ai-agent-loop"]["env"]}
+    assert agent_env["NODE_OPTIONS"] == "--max-old-space-size=2560"
+    assert agent_env["AI_JOB_NODE_MAX_OLD_SPACE_MB"] == "2560"
+    assert agent_env["AI_IGNORE_UNFIXED"] == "true"
+
+    pub_env = {e["name"]: e.get("value") for e in pod_spec["containers"][0]["env"]}
+    assert pub_env["JOB_NAME"] == manifest["metadata"]["name"]
+
+
+def test_build_remediation_prompt_includes_memory_guardrail(monkeypatch):
+    monkeypatch.setattr(config, "AI_JOB_NODE_MAX_OLD_SPACE_MB", 2560)
+    monkeypatch.delenv("AI_JOB_NODE_MAX_OLD_SPACE_MB", raising=False)
+    prompt = ai_worker.build_remediation_prompt({"repo_name": "org/app", "findings": []})
+    assert "--max-old-space-size=2560" in prompt
+    assert "Do NOT raise --max-old-space-size above 2560" in prompt
+
+
+def test_tier1_uses_package_lock_only_and_skips_unfixed_ai_spawn(monkeypatch, tmp_path):
+    (tmp_path / "package.json").write_text('{"name":"demo"}\n')
+    (tmp_path / "package-lock.json").write_text('{"name":"demo","lockfileVersion":3}\n')
+    monkeypatch.setattr(config, "AI_REMEDIATION_ENABLED", True)
+    monkeypatch.setattr(config, "AI_IGNORE_UNFIXED", True)
+    monkeypatch.setattr(remediation, "find_open_auto_remediation_pr", lambda r, b: None)
+
+    recorded_cmds = []
+
+    def fake_run_cmd(cmd, cwd=None, check=True, capture=True, timeout=None):
+        recorded_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(remediation, "run_cmd", fake_run_cmd)
+    monkeypatch.setattr(remediation, "_rescan_remaining_detailed", lambda d: None)
+    spawn_mock = MagicMock(return_value="ai-fix-demo")
+    monkeypatch.setattr(remediation, "spawn_ai_remediation_job", spawn_mock)
+
+    raw_only_unfixed = {
+        "Results": [
+            {
+                "Target": "package-lock.json",
+                "Vulnerabilities": [
+                    {
+                        "VulnerabilityID": "CVE-2025-NOFIX",
+                        "PkgName": "legacy",
+                        "InstalledVersion": "1.0.0",
+                        "FixedVersion": "",
+                        "Severity": "HIGH",
+                    }
+                ],
+            }
+        ]
+    }
+    remediation.remediate_and_create_pr(
+        {"full_name": "org/demo", "default_branch": "main"},
+        str(tmp_path),
+        {"findings": []},
+        raw_report_data=raw_only_unfixed,
+    )
+    assert ["npm", "audit", "fix", "--package-lock-only"] in recorded_cmds
+    spawn_mock.assert_not_called()
+
+
+def test_run_trivy_gate_ignores_unfixed_when_enabled(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "AI_IGNORE_UNFIXED", True)
+    monkeypatch.setattr(ai_worker, "_get_writable_trivy_cache", lambda: str(tmp_path))
+
+    raw_report = {
+        "Results": [
+            {
+                "Target": "package-lock.json",
+                "Vulnerabilities": [
+                    {
+                        "VulnerabilityID": "CVE-2025-UNFIXED",
+                        "PkgName": "unfixable",
+                        "InstalledVersion": "1.0.0",
+                        "FixedVersion": "",
+                        "Severity": "HIGH",
+                    }
+                ],
+            }
+        ]
+    }
+
+    def fake_run_cmd(cmd, capture=True, timeout=None):
+        out_idx = cmd.index("--output") + 1
+        with open(cmd[out_idx], "w") as f:
+            json.dump(raw_report, f)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(ai_worker, "run_cmd", fake_run_cmd)
+    ok, msg = ai_worker.run_trivy_gate(str(tmp_path), set())
+    assert ok is True
+    assert "0 target and 0 new" in msg
+
+
+def test_reconcile_oomkilled_remediation_jobs(monkeypatch):
+    monkeypatch.setattr(config, "AI_REMEDIATION_ENABLED", True)
+    monkeypatch.setattr(config, "AI_MODEL", "primary/model-x")
+    monkeypatch.setattr(config, "AI_MAX_TOKENS", 500000)
+    monkeypatch.setattr(config, "AI_JOB_MEMORY_LIMIT", "4Gi")
+    monkeypatch.setattr(config, "AWS_SNS_TOPIC_ARN", "arn:aws:sns:us-east-1:123456789012:test")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-key")
+    monkeypatch.setattr(k8s_jobs, "_in_cluster_auth", lambda: ({"Authorization": "Bearer tok"}, True))
+
+    jobs_payload = {
+        "items": [
+            {
+                "metadata": {
+                    "name": "ai-fix-oom",
+                    "labels": {"dependency-check/repo": "org-app-12345678"},
+                    "annotations": {"dependency-check/repo-name": "org/app"},
+                },
+                "status": {"failed": 1, "startTime": "2026-12-30T04:00:00Z"},
+                "spec": {
+                    "template": {
+                        "spec": {
+                            "initContainers": [
+                                {"name": "ai-agent-loop", "resources": {"limits": {"memory": "2Gi"}}}
+                            ],
+                            "containers": [{"name": "pr-publisher"}],
+                        }
+                    }
+                },
+            },
+            {
+                "metadata": {
+                    "name": "ai-fix-already-reported",
+                    "annotations": {"dependency-check/oom-reported": "true"},
+                },
+                "status": {"failed": 1},
+            },
+            {
+                "metadata": {"name": "ai-fix-published"},
+                "status": {"failed": 1},
+            },
+        ]
+    }
+
+    pods_by_job = {
+        "job-name=ai-fix-oom": {
+            "items": [
+                {
+                    "metadata": {"name": "ai-fix-oom-pod"},
+                    "status": {
+                        "initContainerStatuses": [
+                            {
+                                "name": "ai-agent-loop",
+                                "state": {
+                                    "terminated": {
+                                        "reason": "OOMKilled",
+                                        "exitCode": 137,
+                                        "finishedAt": "2026-12-30T04:10:00Z",
+                                    }
+                                },
+                            }
+                        ],
+                        "containerStatuses": [],
+                    },
+                }
+            ]
+        },
+        "job-name=ai-fix-published": {
+            "items": [
+                {
+                    "metadata": {"name": "ai-fix-published-pod"},
+                    "status": {
+                        "initContainerStatuses": [
+                            {
+                                "name": "ai-agent-loop",
+                                "state": {"terminated": {"reason": "OOMKilled", "exitCode": 137}},
+                            }
+                        ],
+                        "containerStatuses": [
+                            {
+                                "name": "pr-publisher",
+                                "state": {"terminated": {"reason": "Completed", "exitCode": 0}},
+                            }
+                        ],
+                    },
+                }
+            ]
+        },
+    }
+
+    def fake_get(url, headers=None, params=None, verify=None, timeout=None):
+        resp = MagicMock()
+        resp.status_code = 200
+        if url.endswith("/jobs"):
+            resp.json.return_value = jobs_payload
+        else:
+            resp.json.return_value = pods_by_job.get(params["labelSelector"], {"items": []})
+        return resp
+
+    patched = []
+
+    def fake_patch(url, headers=None, json=None, verify=None, timeout=None):
+        patched.append((url, json))
+        resp = MagicMock()
+        resp.status_code = 200
+        return resp
+
+    saved_records = []
+    sns_calls = []
+
+    class FakeSNS:
+        def publish(self, TopicArn, Subject, Message):
+            sns_calls.append((Subject, Message))
+
+    monkeypatch.setattr(k8s_jobs.requests, "get", fake_get)
+    monkeypatch.setattr(k8s_jobs.requests, "patch", fake_patch)
+    monkeypatch.setattr(k8s_jobs, "has_ai_remediation_record", lambda name: False)
+    monkeypatch.setattr(k8s_jobs, "save_ai_remediation_record", lambda rec: saved_records.append(rec))
+    monkeypatch.setattr(k8s_jobs.boto3, "client", lambda service, region_name=None: FakeSNS())
+
+    reported = k8s_jobs.reconcile_oomkilled_remediation_jobs(namespace="dependency-check")
+    assert len(reported) == 1
+    assert len(saved_records) == 1
+    rec = saved_records[0]
+    assert rec["repo_name"] == "org/app"
+    assert rec["job_name"] == "ai-fix-oom"
+    assert rec["status"] == "FAIL"
+    assert rec["duration_seconds"] == 600.0
+    assert "OOMKilled" in rec["failure_reason"]
+    assert "memory limit=2Gi" in rec["failure_reason"]
+    assert len(sns_calls) == 1
+    assert "OOMKilled: org/app" in sns_calls[0][0]
+    assert len(patched) == 1
+    assert patched[0][0].endswith("/jobs/ai-fix-oom")
+    assert patched[0][1]["metadata"]["annotations"]["dependency-check/oom-reported"] == "true"

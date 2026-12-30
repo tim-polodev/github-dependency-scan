@@ -103,15 +103,17 @@ def scan_repository(repo):
 
         report = parse_report(repo_name, report_data)
         if report:
-            save_to_mongodb(report)
             has_high_or_critical = any(
                 f.get("severity") in ["HIGH", "CRITICAL"] for f in report.get("findings", [])
             )
-            if has_high_or_critical:
-                logger.info(f"[{repo_name}] HIGH/CRITICAL vulnerabilities found. Running auto-remediation...")
-                remediation_info = remediate_and_create_pr(repo, temp_dir, report, raw_report_data=report_data)
-                if remediation_info:
-                    report["remediation"] = remediation_info
+            try:
+                if has_high_or_critical:
+                    logger.info(f"[{repo_name}] HIGH/CRITICAL vulnerabilities found. Running auto-remediation...")
+                    remediation_info = remediate_and_create_pr(repo, temp_dir, report, raw_report_data=report_data)
+                    if remediation_info:
+                        report["remediation"] = remediation_info
+            finally:
+                save_to_mongodb(report)
         return report
 
     except subprocess.TimeoutExpired:

@@ -47,6 +47,10 @@ data:
   AI_JOB_CPU_LIMIT: "1000m"
   AI_JOB_MEMORY_REQUEST: "512Mi"
   AI_JOB_MEMORY_LIMIT: "2Gi"
+  # Keep NODE_OPTIONS ~768Mi-1Gi below AI_JOB_MEMORY_LIMIT (e.g. 2560 for 4Gi)
+  AI_JOB_NODE_MAX_OLD_SPACE_MB: "1280"
+  # Skip CVEs with no published upstream fix in Tier-2 AI targets & Gate 1
+  AI_IGNORE_UNFIXED: "true"
   AI_OPENCODE_CONFIGMAP: "opencode-config"
   AI_PROVIDER_SECRET: "ai-provider-secrets"
   AI_TRIVY_PVC_NAME: "dependency-check-nvd-cache"

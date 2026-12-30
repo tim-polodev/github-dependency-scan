@@ -93,7 +93,7 @@ def parse_report(repo_name, report_data):
     }
 
 
-def parse_trivy_detailed(report_data, min_severity="HIGH"):
+def parse_trivy_detailed(report_data, min_severity="HIGH", ignore_unfixed=False):
     """Extract structured vulnerability records from Trivy JSON for AI remediation briefs."""
     detailed = []
     seen = set()
@@ -110,7 +110,10 @@ def parse_trivy_detailed(report_data, min_severity="HIGH"):
             cve = vuln.get("VulnerabilityID") or ""
             pkg_name = vuln.get("PkgName") or ""
             installed = vuln.get("InstalledVersion") or ""
-            fixed = vuln.get("FixedVersion") or ""
+            fixed = (vuln.get("FixedVersion") or "").strip()
+
+            if ignore_unfixed and not fixed:
+                continue
 
             dedup_key = (cve, pkg_name, installed, target)
             if dedup_key in seen:
