@@ -32,14 +32,34 @@ data:
   MONGO_LOGS_COLLECTION: "execution_logs"
   AI_REMEDIATION_COLLECTION: "ai_remediations"
 
+  # ── Parallel Scanning & Cluster Capacity Controls ──
+  PARALLEL_SCAN_ENABLED: "false"
+  MAX_CONCURRENT_SCAN_JOBS: "4"
+  SCAN_JOB_CPU_REQUEST: "200m"
+  SCAN_JOB_CPU_LIMIT: "1000m"
+  SCAN_JOB_MEMORY_REQUEST: "256Mi"
+  SCAN_JOB_MEMORY_LIMIT: "1Gi"
+  SCAN_JOB_EPHEMERAL_STORAGE_REQUEST: "256Mi"
+  SCAN_JOB_EPHEMERAL_STORAGE_LIMIT: "2Gi"
+  SCAN_JOB_TIMEOUT_SECONDS: "1800"
+  SCAN_FANOUT_POLL_SECONDS: "10"
+  SCAN_FANOUT_MAX_WAIT_SECONDS: "3300"
+  SCAN_WORKER_MOUNT_TRIVY_PVC: "false"
+  CLUSTER_CPU_RESERVE_PERCENT: "20"
+  CLUSTER_MEM_RESERVE_PERCENT: "20"
+  CLUSTER_CPU_RESERVE_MILLICORES: "500"
+  CLUSTER_MEM_RESERVE_MIB: "512"
+  JOB_PRIORITY_CLASS_NAME: "dependency-check-batch-low"
+
   # ── Tier-2 AI Auto-Remediation (Provider-Agnostic OpenCode + K8s Jobs) ──
-  # Set to "true" after configuring opencode-config, ai-provider-secrets, and AI_JOB_IMAGE.
+  # Set to "true" after configuring opencode-config, llm-proxy, ai-provider-secrets, and AI_JOB_IMAGE.
   AI_REMEDIATION_ENABLED: "false"
   AI_MODEL: "primary-provider/your-default-model"
   AI_FALLBACK_MODEL: "fallback-provider/your-fallback-model"
   AI_MAX_TOKENS: "500000"
   AI_MAX_RETRIES: "3"
-  AI_MAX_CONCURRENT_JOBS: "1"
+  AI_MAX_CONCURRENT_JOBS: "2"
+  AI_CONCURRENCY_MODE: "dynamic"
   AI_JOB_TIMEOUT_SECONDS: "900"
   AI_JOB_IMAGE: "<YOUR_REMEDIATOR_IMAGE_PATH>" # e.g. ghcr.io/your-org/dependency-remediator:latest
   AI_JOB_IMAGE_PULL_POLICY: "IfNotPresent"
@@ -47,8 +67,15 @@ data:
   AI_JOB_CPU_LIMIT: "1000m"
   AI_JOB_MEMORY_REQUEST: "512Mi"
   AI_JOB_MEMORY_LIMIT: "2Gi"
+  AI_JOB_EPHEMERAL_STORAGE_REQUEST: "512Mi"
+  AI_JOB_EPHEMERAL_STORAGE_LIMIT: "2Gi"
   # Keep NODE_OPTIONS ~768Mi-1Gi below AI_JOB_MEMORY_LIMIT (e.g. 2560 for 4Gi)
   AI_JOB_NODE_MAX_OLD_SPACE_MB: "1280"
+  # Optional sandbox RuntimeClass (e.g. "gvisor" or "kata") for kernel-level isolation
+  AI_JOB_RUNTIME_CLASS: ""
+  # Zero-secret LLM egress proxy (recommended: ai-agent-loop receives NO provider API keys)
+  AI_LLM_PROXY_ENABLED: "true"
+  AI_LLM_PROXY_URL: "http://llm-proxy.dependency-check.svc.cluster.local:4000"
   # Skip CVEs with no published upstream fix in Tier-2 AI targets & Gate 1
   AI_IGNORE_UNFIXED: "true"
   AI_OPENCODE_CONFIGMAP: "opencode-config"

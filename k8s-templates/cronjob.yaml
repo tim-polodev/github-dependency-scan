@@ -290,6 +290,144 @@ spec:
                       name: dependency-check-config
                       key: AI_TRIVY_PVC_NAME
                       optional: true
+                - name: PARALLEL_SCAN_ENABLED
+                  valueFrom:
+                    configMapKeyRef:
+                      name: dependency-check-config
+                      key: PARALLEL_SCAN_ENABLED
+                      optional: true
+                - name: MAX_CONCURRENT_SCAN_JOBS
+                  valueFrom:
+                    configMapKeyRef:
+                      name: dependency-check-config
+                      key: MAX_CONCURRENT_SCAN_JOBS
+                      optional: true
+                - name: SCAN_JOB_CPU_REQUEST
+                  valueFrom:
+                    configMapKeyRef:
+                      name: dependency-check-config
+                      key: SCAN_JOB_CPU_REQUEST
+                      optional: true
+                - name: SCAN_JOB_CPU_LIMIT
+                  valueFrom:
+                    configMapKeyRef:
+                      name: dependency-check-config
+                      key: SCAN_JOB_CPU_LIMIT
+                      optional: true
+                - name: SCAN_JOB_MEMORY_REQUEST
+                  valueFrom:
+                    configMapKeyRef:
+                      name: dependency-check-config
+                      key: SCAN_JOB_MEMORY_REQUEST
+                      optional: true
+                - name: SCAN_JOB_MEMORY_LIMIT
+                  valueFrom:
+                    configMapKeyRef:
+                      name: dependency-check-config
+                      key: SCAN_JOB_MEMORY_LIMIT
+                      optional: true
+                - name: SCAN_JOB_EPHEMERAL_STORAGE_REQUEST
+                  valueFrom:
+                    configMapKeyRef:
+                      name: dependency-check-config
+                      key: SCAN_JOB_EPHEMERAL_STORAGE_REQUEST
+                      optional: true
+                - name: SCAN_JOB_EPHEMERAL_STORAGE_LIMIT
+                  valueFrom:
+                    configMapKeyRef:
+                      name: dependency-check-config
+                      key: SCAN_JOB_EPHEMERAL_STORAGE_LIMIT
+                      optional: true
+                - name: SCAN_JOB_TIMEOUT_SECONDS
+                  valueFrom:
+                    configMapKeyRef:
+                      name: dependency-check-config
+                      key: SCAN_JOB_TIMEOUT_SECONDS
+                      optional: true
+                - name: SCAN_FANOUT_POLL_SECONDS
+                  valueFrom:
+                    configMapKeyRef:
+                      name: dependency-check-config
+                      key: SCAN_FANOUT_POLL_SECONDS
+                      optional: true
+                - name: SCAN_FANOUT_MAX_WAIT_SECONDS
+                  valueFrom:
+                    configMapKeyRef:
+                      name: dependency-check-config
+                      key: SCAN_FANOUT_MAX_WAIT_SECONDS
+                      optional: true
+                - name: SCAN_WORKER_MOUNT_TRIVY_PVC
+                  valueFrom:
+                    configMapKeyRef:
+                      name: dependency-check-config
+                      key: SCAN_WORKER_MOUNT_TRIVY_PVC
+                      optional: true
+                - name: CLUSTER_CPU_RESERVE_PERCENT
+                  valueFrom:
+                    configMapKeyRef:
+                      name: dependency-check-config
+                      key: CLUSTER_CPU_RESERVE_PERCENT
+                      optional: true
+                - name: CLUSTER_MEM_RESERVE_PERCENT
+                  valueFrom:
+                    configMapKeyRef:
+                      name: dependency-check-config
+                      key: CLUSTER_MEM_RESERVE_PERCENT
+                      optional: true
+                - name: CLUSTER_CPU_RESERVE_MILLICORES
+                  valueFrom:
+                    configMapKeyRef:
+                      name: dependency-check-config
+                      key: CLUSTER_CPU_RESERVE_MILLICORES
+                      optional: true
+                - name: CLUSTER_MEM_RESERVE_MIB
+                  valueFrom:
+                    configMapKeyRef:
+                      name: dependency-check-config
+                      key: CLUSTER_MEM_RESERVE_MIB
+                      optional: true
+                - name: JOB_PRIORITY_CLASS_NAME
+                  valueFrom:
+                    configMapKeyRef:
+                      name: dependency-check-config
+                      key: JOB_PRIORITY_CLASS_NAME
+                      optional: true
+                - name: AI_CONCURRENCY_MODE
+                  valueFrom:
+                    configMapKeyRef:
+                      name: dependency-check-config
+                      key: AI_CONCURRENCY_MODE
+                      optional: true
+                - name: AI_JOB_EPHEMERAL_STORAGE_REQUEST
+                  valueFrom:
+                    configMapKeyRef:
+                      name: dependency-check-config
+                      key: AI_JOB_EPHEMERAL_STORAGE_REQUEST
+                      optional: true
+                - name: AI_JOB_EPHEMERAL_STORAGE_LIMIT
+                  valueFrom:
+                    configMapKeyRef:
+                      name: dependency-check-config
+                      key: AI_JOB_EPHEMERAL_STORAGE_LIMIT
+                      optional: true
+                - name: AI_JOB_RUNTIME_CLASS
+                  valueFrom:
+                    configMapKeyRef:
+                      name: dependency-check-config
+                      key: AI_JOB_RUNTIME_CLASS
+                      optional: true
+                - name: AI_LLM_PROXY_ENABLED
+                  valueFrom:
+                    configMapKeyRef:
+                      name: dependency-check-config
+                      key: AI_LLM_PROXY_ENABLED
+                      optional: true
+                - name: AI_LLM_PROXY_URL
+                  valueFrom:
+                    configMapKeyRef:
+                      name: dependency-check-config
+                      key: AI_LLM_PROXY_URL
+                      optional: true
 
                 # Persistent data and cache paths
                 - name: DATA_DIR

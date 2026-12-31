@@ -44,6 +44,25 @@ _ALLOWED_DEPENDENCY_PATTERNS = (
 )
 
 
+_SCRUBBED_ENV_KEYS = (
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "PIP_NO_CACHE_DIR",
+    "NPM_CONFIG_CACHE",
+    "NODE_OPTIONS",
+    "LANG",
+    "LC_ALL",
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+)
+
+
+def _build_scrubbed_tool_env():
+    """Return a minimal env dict stripped of cloud, GitHub, Mongo, and K8s secrets."""
+    return {k: os.environ[k] for k in _SCRUBBED_ENV_KEYS if k in os.environ}
+
+
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 def validate_node_version(version):
@@ -172,6 +191,7 @@ def remediate_and_create_pr(
 
     # 2. Run ecosystem-specific deterministic remediation tools (Tier 1)
     tier1_actions = []
+    tool_env = _build_scrubbed_tool_env()
     req_file = os.path.join(temp_dir, "requirements.txt")
     if os.path.exists(req_file):
         logger.info(f"[{repo_name}] Running pre-installed pip-audit --fix...")
@@ -182,6 +202,7 @@ def remediate_and_create_pr(
                 cwd=temp_dir,
                 check=False,
                 timeout=CMD_TIMEOUT_SECONDS,
+                env=tool_env,
             )
         except Exception as e:
             logger.error(f"[{repo_name}] Failed to run pip-audit remediation: {str(e)}")
@@ -194,7 +215,7 @@ def remediate_and_create_pr(
                 f"[{repo_name}] Detected Node.js version {node_ver} in repo config; "
                 f"running npm audit fix with container Node 22 runtime."
             )
-        npm_cmd = ["npm", "audit", "fix"]
+        npm_cmd = ["npm", "audit", "fix", "--ignore-scripts"]
         if os.path.isfile(os.path.join(temp_dir, "package-lock.json")):
             npm_cmd.append("--package-lock-only")
         if effective_fix_breaking:
@@ -203,7 +224,13 @@ def remediate_and_create_pr(
         logger.info(f"[{repo_name}] Found package.json. Running {npm_cmd_str}...")
         tier1_actions.append(npm_cmd_str)
         try:
-            run_cmd(npm_cmd, cwd=temp_dir, check=False, timeout=CMD_TIMEOUT_SECONDS)
+            run_cmd(
+                npm_cmd,
+                cwd=temp_dir,
+                check=False,
+                timeout=CMD_TIMEOUT_SECONDS,
+                env=tool_env,
+            )
         except Exception as e:
             logger.error(f"[{repo_name}] Failed to run {npm_cmd_str}: {str(e)}")
 

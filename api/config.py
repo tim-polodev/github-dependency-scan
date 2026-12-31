@@ -43,6 +43,25 @@ class Settings:
     SCAN_EXECUTION_MODE: str = os.getenv("SCAN_EXECUTION_MODE", "auto").lower()
     OPENCODE_CONFIG_PATH: str = os.getenv("OPENCODE_CONFIG_PATH", "/etc/opencode/opencode.json")
 
+    # Parallel scanning & cluster capacity controls
+    MAX_CONCURRENT_SCAN_JOBS: int = int(os.getenv("MAX_CONCURRENT_SCAN_JOBS", "4"))
+    AI_MAX_CONCURRENT_JOBS: int = int(os.getenv("AI_MAX_CONCURRENT_JOBS", "1"))
+    SCAN_JOB_CPU_REQUEST: str = os.getenv("SCAN_JOB_CPU_REQUEST", "200m")
+    SCAN_JOB_CPU_LIMIT: str = os.getenv("SCAN_JOB_CPU_LIMIT", "1000m")
+    SCAN_JOB_MEMORY_REQUEST: str = os.getenv("SCAN_JOB_MEMORY_REQUEST", "256Mi")
+    SCAN_JOB_MEMORY_LIMIT: str = os.getenv("SCAN_JOB_MEMORY_LIMIT", "1Gi")
+    SCAN_JOB_EPHEMERAL_STORAGE_REQUEST: str = os.getenv("SCAN_JOB_EPHEMERAL_STORAGE_REQUEST", "256Mi")
+    SCAN_JOB_EPHEMERAL_STORAGE_LIMIT: str = os.getenv("SCAN_JOB_EPHEMERAL_STORAGE_LIMIT", "2Gi")
+    AI_JOB_CPU_REQUEST: str = os.getenv("AI_JOB_CPU_REQUEST", "250m")
+    AI_JOB_MEMORY_REQUEST: str = os.getenv("AI_JOB_MEMORY_REQUEST", "512Mi")
+    CLUSTER_CPU_RESERVE_PERCENT: int = int(os.getenv("CLUSTER_CPU_RESERVE_PERCENT", "20"))
+    CLUSTER_MEM_RESERVE_PERCENT: int = int(os.getenv("CLUSTER_MEM_RESERVE_PERCENT", "20"))
+    CLUSTER_CPU_RESERVE_MILLICORES: int = int(os.getenv("CLUSTER_CPU_RESERVE_MILLICORES", "500"))
+    CLUSTER_MEM_RESERVE_MIB: int = int(os.getenv("CLUSTER_MEM_RESERVE_MIB", "512"))
+    JOB_PRIORITY_CLASS_NAME: str = os.getenv("JOB_PRIORITY_CLASS_NAME", "")
+    SCAN_WORKER_MOUNT_TRIVY_PVC: bool = os.getenv("SCAN_WORKER_MOUNT_TRIVY_PVC", "false").lower() == "true"
+    BATCH_DISPATCH_POLL_SECONDS: int = int(os.getenv("BATCH_DISPATCH_POLL_SECONDS", "5"))
+
     # Default AI / Scanner settings (mirrors dependency-check-config)
     AI_REMEDIATION_ENABLED: bool = os.getenv("AI_REMEDIATION_ENABLED", "false").lower() == "true"
     AI_MODEL: str = os.getenv("AI_MODEL", "")

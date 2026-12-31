@@ -195,6 +195,21 @@ export const api = {
       { timeout: 15000 }
     ),
 
+  // Cluster capacity & parallel multi-repo batch scanning
+  getClusterCapacity: () => retryRequest({ method: 'GET', url: '/repos/cluster-capacity' }),
+
+  triggerBatchScan: (payload) =>
+    apiClient.post('/repos/scan-batch', payload, { timeout: 30000 }),
+
+  getScanBatches: (limit = 10) =>
+    retryRequest({ method: 'GET', url: '/repos/scan-batches', params: { limit } }),
+
+  getScanBatch: (batchId) =>
+    apiClient.get(`/repos/scan-batches/${encodeURIComponent(batchId)}`, { timeout: 15000 }),
+
+  cancelScanBatch: (batchId) =>
+    apiClient.post(`/repos/scan-batches/${encodeURIComponent(batchId)}/cancel`, {}, { timeout: 15000 }),
+
   // Statistics
   getTrends: (days = 30, startDate = null, endDate = null) => {
     const params = { days };

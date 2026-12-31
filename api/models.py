@@ -156,3 +156,11 @@ class ManualScanRequest(BaseModel):
 class ManualPrRequest(BaseModel):
     """Payload to trigger manual PR creation via 2-Tier remediation."""
     confirm_duplicate: bool = False
+
+
+class BatchScanRequest(BaseModel):
+    """Payload to trigger cluster-aware parallel batch scanning across multiple repositories."""
+    repos: Optional[List[str]] = None
+    scan_all: bool = False
+    run_remediation: bool = True
+    max_parallel: Optional[int] = Field(None, ge=1, le=50)

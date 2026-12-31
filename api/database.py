@@ -27,6 +27,8 @@ def ensure_indexes(database) -> None:
         database["repo_settings"].create_index([("repo_name", ASCENDING)], unique=True)
         database["manual_jobs"].create_index([("created_at", DESCENDING)])
         database["manual_jobs"].create_index([("repo_name", ASCENDING), ("created_at", DESCENDING)])
+        database["scan_batches"].create_index([("batch_id", ASCENDING)], unique=True)
+        database["scan_batches"].create_index([("created_at", DESCENDING)])
     except Exception as e:
         logger.warning(f"Failed to ensure MongoDB indexes: {e}")
 

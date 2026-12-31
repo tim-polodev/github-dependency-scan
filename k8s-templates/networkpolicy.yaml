@@ -26,7 +26,18 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    # Allow HTTPS egress to public endpoints (GitHub, package registries, LLM APIs)
+    # Allow zero-secret LLM proxy egress inside the namespace
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: dependency-check
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: llm-proxy
+      ports:
+        - protocol: TCP
+          port: 4000
+    # Allow HTTPS egress to public endpoints (GitHub, package registries)
     # while blocking RFC1918 private networks and link-local/metadata endpoints.
     - to:
         - ipBlock:
@@ -49,3 +60,52 @@ spec:
     #   ports:
     #     - protocol: TCP
     #       port: 27017
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: llm-proxy-policy
+  namespace: dependency-check
+  labels:
+    app.kubernetes.io/name: dependency-check
+    app.kubernetes.io/component: llm-proxy
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: llm-proxy
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: ai-remediator
+      ports:
+        - protocol: TCP
+          port: 4000
+  egress:
+    # Allow DNS resolution
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Allow HTTPS egress to public upstream LLM APIs only
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+              - 100.64.0.0/10
+      ports:
+        - protocol: TCP
+          port: 443

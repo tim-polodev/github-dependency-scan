@@ -6,9 +6,11 @@ metadata:
   labels:
     app.kubernetes.io/name: dependency-check
 data:
-  # Define ANY OpenAI-compatible provider here using {env:VAR_NAME} placeholders.
-  # Reference the chosen model in dependency-check-config as "<provider-id>/<model-id>".
-  # Put the matching API keys into the "ai-provider-secrets" Kubernetes Secret.
+  # Zero-secret mode (default, recommended when AI_LLM_PROXY_ENABLED=true):
+  # Route providers through the in-cluster llm-proxy Service which holds the real
+  # API keys from "ai-provider-secrets" and enforces provider/model allowlists.
+  # Direct mode fallback (only when AI_LLM_PROXY_ENABLED=false): replace baseURL
+  # with the upstream provider URL and set apiKey to "{env:PRIMARY_AI_API_KEY}".
   opencode.json: |
     {
       "$schema": "https://opencode.ai/config.json",
@@ -17,8 +19,8 @@ data:
           "npm": "@ai-sdk/openai-compatible",
           "name": "Primary OpenAI-Compatible Provider",
           "options": {
-            "baseURL": "https://api.example-provider.com/v1",
-            "apiKey": "{env:PRIMARY_AI_API_KEY}"
+            "baseURL": "http://llm-proxy.dependency-check.svc.cluster.local:4000/providers/primary-provider/v1",
+            "apiKey": "proxy-managed"
           },
           "models": {
             "your-default-model": {
@@ -36,8 +38,8 @@ data:
           "npm": "@ai-sdk/openai-compatible",
           "name": "Fallback OpenAI-Compatible Provider",
           "options": {
-            "baseURL": "https://api.example-fallback.com/v1",
-            "apiKey": "{env:FALLBACK_AI_API_KEY}"
+            "baseURL": "http://llm-proxy.dependency-check.svc.cluster.local:4000/providers/fallback-provider/v1",
+            "apiKey": "proxy-managed"
           },
           "models": {
             "your-fallback-model": {

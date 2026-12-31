@@ -264,18 +264,40 @@ function Repositories({ showNotification }) {
   const [prPreflightError, setPrPreflightError] = useState('');
   const [prSubmitting, setPrSubmitting] = useState(false);
 
+  // Cluster capacity & batch scan state
+  const [capacity, setCapacity] = useState(null);
+  const [selectedRepos, setSelectedRepos] = useState([]);
+  const [latestBatch, setLatestBatch] = useState(null);
+  const [batchSubmitting, setBatchSubmitting] = useState(false);
+  const [batchCancelling, setBatchCancelling] = useState(false);
+
+  const loadCapacityAndBatch = useCallback(async () => {
+    try {
+      const [capRes, batchRes] = await Promise.all([
+        api.getClusterCapacity().catch(() => null),
+        api.getScanBatches(1).catch(() => null),
+      ]);
+      if (capRes?.data) setCapacity(capRes.data);
+      const batches = batchRes?.data?.batches || [];
+      if (batches.length > 0) setLatestBatch(batches[0]);
+    } catch {
+      // Non-fatal: UI still functions without capacity telemetry
+    }
+  }, []);
+
   const loadOverview = useCallback(async () => {
     setLoading(true);
     try {
       const [cfgRes, reposRes] = await Promise.all([api.getReposConfig(), api.getRepos()]);
       setConfig(cfgRes.data);
       setRepos(reposRes.data?.repos || []);
+      await loadCapacityAndBatch();
     } catch (err) {
       showNotification?.(err.response?.data?.detail || 'Failed to load repositories', 'error');
     } finally {
       setLoading(false);
     }
-  }, [showNotification]);
+  }, [showNotification, loadCapacityAndBatch]);
 
   useEffect(() => {
     loadOverview();
@@ -302,6 +324,27 @@ function Repositories({ showNotification }) {
     }, 15000);
     return () => clearInterval(timer);
   }, [hasActiveJobs]);
+
+  const isBatchActive = Boolean(
+    latestBatch && ['QUEUED', 'RUNNING'].includes(latestBatch.status)
+  );
+
+  useEffect(() => {
+    if (!isBatchActive || !latestBatch?.batch_id) return undefined;
+    const batchId = latestBatch.batch_id;
+    const timer = setInterval(() => {
+      Promise.all([
+        api.getScanBatch(batchId).catch(() => null),
+        api.getClusterCapacity().catch(() => null),
+        api.getRepos().catch(() => null),
+      ]).then(([bRes, cRes, rRes]) => {
+        if (bRes?.data) setLatestBatch(bRes.data);
+        if (cRes?.data) setCapacity(cRes.data);
+        if (rRes?.data?.repos) setRepos(rRes.data.repos);
+      });
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [isBatchActive, latestBatch?.batch_id]);
 
   useEffect(() => {
     const repoParam = searchParams.get('repo');
@@ -514,6 +557,64 @@ function Repositories({ showNotification }) {
     return repos.filter((r) => r.repo_name.toLowerCase().includes(q));
   }, [repos, search]);
 
+  const filteredRepoNames = useMemo(
+    () => filteredRepos.map((r) => r.repo_name),
+    [filteredRepos]
+  );
+
+  const allFilteredSelected =
+    filteredRepoNames.length > 0 &&
+    filteredRepoNames.every((name) => selectedRepos.includes(name));
+
+  const toggleSelectAllFiltered = () => {
+    if (allFilteredSelected) {
+      setSelectedRepos((prev) => prev.filter((name) => !filteredRepoNames.includes(name)));
+    } else {
+      setSelectedRepos((prev) => Array.from(new Set([...prev, ...filteredRepoNames])));
+    }
+  };
+
+  const toggleRepoSelection = (repoName) => {
+    setSelectedRepos((prev) =>
+      prev.includes(repoName) ? prev.filter((n) => n !== repoName) : [...prev, repoName]
+    );
+  };
+
+  const handleBatchScan = async (scanAll) => {
+    if (!scanAll && selectedRepos.length === 0) return;
+    setBatchSubmitting(true);
+    try {
+      const payload = scanAll
+        ? { scan_all: true, run_remediation: true }
+        : { repos: selectedRepos, run_remediation: true };
+      const res = await api.triggerBatchScan(payload);
+      if (res.data?.batch) setLatestBatch(res.data.batch);
+      showNotification?.(res.data?.message || 'Batch scan queued.', 'success');
+      if (!scanAll) setSelectedRepos([]);
+      await loadCapacityAndBatch();
+      const reposRes = await api.getRepos().catch(() => null);
+      if (reposRes?.data?.repos) setRepos(reposRes.data.repos);
+    } catch (err) {
+      showNotification?.(err.response?.data?.detail || 'Failed to start batch scan', 'error');
+    } finally {
+      setBatchSubmitting(false);
+    }
+  };
+
+  const handleCancelBatch = async () => {
+    if (!latestBatch?.batch_id) return;
+    setBatchCancelling(true);
+    try {
+      const res = await api.cancelScanBatch(latestBatch.batch_id);
+      if (res.data?.batch) setLatestBatch(res.data.batch);
+      showNotification?.('Cancelled remaining queued repositories.', 'success');
+    } catch (err) {
+      showNotification?.(err.response?.data?.detail || 'Failed to cancel batch scan', 'error');
+    } finally {
+      setBatchCancelling(false);
+    }
+  };
+
   const selectedParts = splitRepo(selectedRepo);
 
   return (
@@ -566,6 +667,125 @@ function Repositories({ showNotification }) {
           </button>
         </div>
       </div>
+
+      {capacity && (
+        <div className="capacity-strip" aria-label="Cluster capacity summary">
+          <div className="capacity-metrics">
+            <span className="config-badge">
+              Capacity Mode: {capacity.mode}
+              {capacity.nodes_ready > 0 ? ` (${capacity.nodes_ready} node${capacity.nodes_ready === 1 ? '' : 's'})` : ''}
+            </span>
+            {capacity.available_cpu_m != null && capacity.available_mem_mib != null && (
+              <span className="capacity-metric">
+                Headroom: <strong>{capacity.available_cpu_m}m CPU</strong> /{' '}
+                <strong>{capacity.available_mem_mib} MiB RAM</strong>
+              </span>
+            )}
+            <span className="capacity-metric">
+              Scan Jobs:{' '}
+              <strong>
+                {capacity.active_scan_jobs}/{capacity.max_concurrent_scan_jobs}
+              </strong>{' '}
+              ({capacity.available_scan_slots} slot{capacity.available_scan_slots === 1 ? '' : 's'} free)
+            </span>
+            <span className="capacity-metric">
+              AI Jobs:{' '}
+              <strong>
+                {capacity.active_ai_jobs}/{capacity.max_concurrent_ai_jobs}
+              </strong>{' '}
+              ({capacity.available_ai_slots} free)
+            </span>
+            {capacity.backpressure_active && (
+              <span className="capacity-badge-warn" role="status">
+                Backpressure: {capacity.pending_unschedulable_pods} unschedulable Pending pod(s)
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={loadCapacityAndBatch}
+          >
+            Refresh Capacity
+          </button>
+        </div>
+      )}
+
+      {latestBatch && (
+        <div className="batch-panel" aria-live="polite">
+          <div className="batch-panel-header">
+            <div className="batch-panel-title">
+              <span>Batch Scan: {latestBatch.batch_id}</span>
+              <span
+                className={`status-pill ${
+                  latestBatch.status === 'COMPLETED'
+                    ? 'status-pass'
+                    : latestBatch.status === 'FAILED'
+                    ? 'status-fail'
+                    : latestBatch.status === 'CANCELLED'
+                    ? 'status-muted'
+                    : 'status-running'
+                }`}
+              >
+                {latestBatch.status}
+              </span>
+            </div>
+            {isBatchActive && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={handleCancelBatch}
+                disabled={batchCancelling}
+              >
+                {batchCancelling ? 'Cancelling…' : 'Cancel Remaining'}
+              </button>
+            )}
+          </div>
+          {(() => {
+            const c = latestBatch.counts || {};
+            const total = c.total || 0;
+            const done = (c.succeeded || 0) + (c.failed || 0) + (c.cancelled || 0);
+            const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+            const fillClass =
+              latestBatch.status === 'COMPLETED'
+                ? 'done'
+                : latestBatch.status === 'FAILED'
+                ? 'failed'
+                : latestBatch.status === 'PARTIAL'
+                ? 'partial'
+                : '';
+            return (
+              <>
+                <div className="batch-progress-track" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
+                  <div className={`batch-progress-fill ${fillClass}`} style={{ width: `${pct}%` }} />
+                </div>
+                <div className="batch-counts">
+                  <span>Total: {total}</span>
+                  <span>Queued: {c.queued || 0}</span>
+                  <span>Running: {c.running || 0}</span>
+                  <span>Succeeded: {c.succeeded || 0}</span>
+                  <span>Failed: {c.failed || 0}</span>
+                  {(c.cancelled || 0) > 0 && <span>Cancelled: {c.cancelled}</span>}
+                  {latestBatch.last_dispatch_reason && latestBatch.last_dispatch_reason !== 'ok' && (
+                    <span>Scheduler: {latestBatch.last_dispatch_reason}</span>
+                  )}
+                </div>
+              </>
+            );
+          })()}
+          <div className="batch-repo-chips">
+            {(latestBatch.items || []).map((item) => (
+              <span
+                key={item.repo_name}
+                className={`batch-repo-chip ${(item.status || '').toLowerCase()}`}
+                title={item.error || item.job_name || item.status}
+              >
+                {item.repo_name}: {item.status}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
 
       {showSyncOverrides && (
         <div className="sync-panel">
@@ -718,23 +938,52 @@ function Repositories({ showNotification }) {
 
       <div className="repos-card">
         <div className="repos-filter-row">
-          <input
-            type="search"
-            className="search-input"
-            placeholder="Filter repositories…"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            aria-label="Filter repositories"
-          />
-          <span className="muted-text">
-            {filteredRepos.length} of {repos.length} repositories
-          </span>
+          <div className="filter-left-group">
+            <input
+              type="search"
+              className="search-input"
+              placeholder="Filter repositories…"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              aria-label="Filter repositories"
+            />
+            <span className="muted-text">
+              {filteredRepos.length} of {repos.length} repositories
+            </span>
+          </div>
+          <div className="filter-right-group">
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => handleBatchScan(false)}
+              disabled={batchSubmitting || selectedRepos.length === 0}
+            >
+              {batchSubmitting ? 'Queueing…' : `Scan Selected (${selectedRepos.length})`}
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => handleBatchScan(true)}
+              disabled={batchSubmitting || repos.length === 0}
+            >
+              Scan All
+            </button>
+          </div>
         </div>
 
         <div className="table-scroll">
           <table className="repos-table">
             <thead>
               <tr>
+                <th className="select-col">
+                  <input
+                    type="checkbox"
+                    aria-label="Select all filtered repositories"
+                    checked={allFilteredSelected}
+                    onChange={toggleSelectAllFiltered}
+                    disabled={filteredRepos.length === 0}
+                  />
+                </th>
                 <th>Repository</th>
                 <th>Vulnerabilities</th>
                 <th>AI Agent</th>
@@ -747,13 +996,13 @@ function Repositories({ showNotification }) {
             <tbody>
               {loading && repos.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="muted-text">
+                  <td colSpan={8} className="muted-text">
                     Loading repositories…
                   </td>
                 </tr>
               ) : filteredRepos.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="muted-text">
+                  <td colSpan={8} className="muted-text">
                     No repositories found. Click &ldquo;Sync Repos from GitHub&rdquo; to discover repositories.
                   </td>
                 </tr>
@@ -765,6 +1014,14 @@ function Repositories({ showNotification }) {
                   const isSelected = selectedRepo === repo.repo_name;
                   return (
                     <tr key={repo.repo_name} className={isSelected ? 'selected-row' : ''}>
+                      <td className="select-col">
+                        <input
+                          type="checkbox"
+                          aria-label={`Select ${repo.repo_name}`}
+                          checked={selectedRepos.includes(repo.repo_name)}
+                          onChange={() => toggleRepoSelection(repo.repo_name)}
+                        />
+                      </td>
                       <td>
                         <div className="repo-name-cell">
                           <button

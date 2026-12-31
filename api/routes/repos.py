@@ -4,6 +4,9 @@ stage-by-stage scan logs, manual repo scans, and confirmed manual PR creation.
 """
 import datetime
 import logging
+import threading
+import time
+import uuid
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Query
@@ -15,6 +18,7 @@ from api.models import (
     AISettingsOverride,
     AgentsMdPushRequest,
     AgentsMdUpdate,
+    BatchScanRequest,
     ManualPrRequest,
     ManualScanRequest,
     RepoSettingsUpdate,
@@ -223,6 +227,333 @@ async def update_global_defaults(payload: AISettingsOverride) -> Dict[str, Any]:
     except Exception as e:
         logger.error(f"Failed to save global AI defaults: {e}")
         raise HTTPException(status_code=500, detail="Failed to save global AI defaults")
+
+
+_batch_lock = threading.Lock()
+_batch_dispatcher_thread: Optional[threading.Thread] = None
+_ACTIVE_BATCH_STATUSES = ("QUEUED", "RUNNING")
+_TERMINAL_ITEM_STATUSES = ("SUCCEEDED", "FAILED", "CANCELLED")
+
+
+def _compute_batch_counts(items: List[Dict[str, Any]]) -> Dict[str, int]:
+    counts = {"total": len(items), "queued": 0, "running": 0, "succeeded": 0, "failed": 0, "cancelled": 0}
+    for item in items:
+        st = (item.get("status") or "QUEUED").upper()
+        if st == "QUEUED":
+            counts["queued"] += 1
+        elif st in ("PENDING", "RUNNING"):
+            counts["running"] += 1
+        elif st == "SUCCEEDED":
+            counts["succeeded"] += 1
+        elif st == "FAILED":
+            counts["failed"] += 1
+        elif st == "CANCELLED":
+            counts["cancelled"] += 1
+    return counts
+
+
+def _derive_batch_status(items: List[Dict[str, Any]], cancel_requested: bool = False) -> str:
+    counts = _compute_batch_counts(items)
+    if counts["total"] == 0:
+        return "COMPLETED"
+    if counts["running"] > 0:
+        return "RUNNING"
+    if counts["queued"] > 0:
+        return "CANCELLED" if cancel_requested else "QUEUED"
+    if cancel_requested and counts["cancelled"] > 0 and counts["succeeded"] == 0 and counts["failed"] == 0:
+        return "CANCELLED"
+    if counts["failed"] == 0 and counts["cancelled"] == 0:
+        return "COMPLETED"
+    if counts["succeeded"] == 0 and counts["cancelled"] == 0:
+        return "FAILED"
+    if counts["succeeded"] == 0 and counts["failed"] == 0 and counts["cancelled"] > 0:
+        return "CANCELLED"
+    return "PARTIAL"
+
+
+def _advance_scan_batch(batch_id: str) -> Optional[Dict[str, Any]]:
+    """Reconcile running items and dispatch queued repos within live cluster headroom."""
+    with _batch_lock:
+        batches_col = db.get_collection("scan_batches")
+        manual_col = db.get_collection("manual_jobs")
+        batch = batches_col.find_one({"batch_id": batch_id}, {"_id": 0})
+        if not batch:
+            return None
+
+        items: List[Dict[str, Any]] = list(batch.get("items") or [])
+        changed = False
+        now = _utc_now_iso()
+
+        # 1. Reconcile running/pending items
+        for item in items:
+            if item.get("status") not in ("PENDING", "RUNNING"):
+                continue
+            job_name = item.get("job_name") or ""
+            if not job_name:
+                continue
+            new_status = None
+            new_error = ""
+            if item.get("execution_mode") == "k8s" and k8s_client.is_in_cluster():
+                live = k8s_client.get_job_status(job_name)
+                if live:
+                    new_status = live.get("status")
+            else:
+                mj = manual_col.find_one({"job_name": job_name}, {"status": 1, "error": 1})
+                if mj:
+                    new_status = mj.get("status")
+                    new_error = mj.get("error") or ""
+
+            if new_status and new_status != item.get("status"):
+                item["status"] = new_status
+                if new_error:
+                    item["error"] = new_error
+                item["updated_at"] = now
+                if new_status in _TERMINAL_ITEM_STATUSES:
+                    item["completed_at"] = now
+                changed = True
+
+        # 2. If cancel requested, mark queued items as CANCELLED
+        cancel_requested = bool(batch.get("cancel_requested"))
+        if cancel_requested:
+            for item in items:
+                if item.get("status") == "QUEUED":
+                    item["status"] = "CANCELLED"
+                    item["updated_at"] = now
+                    item["completed_at"] = now
+                    changed = True
+
+        # 3. Dispatch next queued items up to available cluster slots & batch cap
+        queued_items = [it for it in items if it.get("status") == "QUEUED"]
+        last_reason = batch.get("last_dispatch_reason") or ""
+        if queued_items and not cancel_requested:
+            batch_running = sum(1 for it in items if it.get("status") in ("PENDING", "RUNNING"))
+            local_active_scan = None
+            if not k8s_client.is_in_cluster():
+                local_active_scan = len(
+                    list(manual_col.find({"status": "RUNNING"}, {"_id": 1}))
+                )
+            capacity = k8s_client.get_cluster_capacity_summary(
+                active_scan_jobs=local_active_scan,
+            )
+            batch_cap = min(
+                int(batch.get("max_parallel") or settings.MAX_CONCURRENT_SCAN_JOBS),
+                settings.MAX_CONCURRENT_SCAN_JOBS,
+            )
+            batch_remaining = max(0, batch_cap - batch_running)
+            slots = min(batch_remaining, int(capacity.get("available_scan_slots") or 0))
+            last_reason = capacity.get("reason") or "ok"
+
+            if slots > 0:
+                for item in queued_items[:slots]:
+                    try:
+                        job_info = k8s_client.trigger_manual_scan_job(
+                            repo_name=item["repo_name"],
+                            force_new_pr=False,
+                            run_remediation=bool(batch.get("run_remediation", True)),
+                            on_local_complete=_update_local_job_status,
+                            batch_id=batch_id,
+                        )
+                        _record_manual_job(
+                            repo_name=item["repo_name"],
+                            job_info=job_info,
+                            trigger_mode="manual_batch",
+                            force_new_pr=False,
+                            run_remediation=bool(batch.get("run_remediation", True)),
+                        )
+                        item["job_name"] = job_info["job_name"]
+                        item["execution_mode"] = job_info["execution_mode"]
+                        item["status"] = "RUNNING" if job_info["execution_mode"] == "local" else "PENDING"
+                        item["started_at"] = now
+                        item["updated_at"] = now
+                        changed = True
+                    except Exception as e:
+                        item["status"] = "FAILED"
+                        item["error"] = k8s_client.redact_secrets(str(e))[:500]
+                        item["updated_at"] = now
+                        item["completed_at"] = now
+                        changed = True
+
+        counts = _compute_batch_counts(items)
+        new_batch_status = _derive_batch_status(items, cancel_requested=cancel_requested)
+        if changed or new_batch_status != batch.get("status") or last_reason != batch.get("last_dispatch_reason"):
+            update_fields: Dict[str, Any] = {
+                "items": items,
+                "counts": counts,
+                "status": new_batch_status,
+                "last_dispatch_reason": last_reason,
+                "updated_at": now,
+            }
+            if new_batch_status not in _ACTIVE_BATCH_STATUSES and not batch.get("completed_at"):
+                update_fields["completed_at"] = now
+            batches_col.update_one({"batch_id": batch_id}, {"$set": update_fields})
+            batch.update(update_fields)
+
+        return batch
+
+
+def _batch_dispatcher_loop() -> None:
+    poll = max(1, settings.BATCH_DISPATCH_POLL_SECONDS)
+    while True:
+        try:
+            active_docs = list(
+                db.get_collection("scan_batches").find(
+                    {"status": {"$in": list(_ACTIVE_BATCH_STATUSES)}},
+                    {"batch_id": 1},
+                )
+            )
+            if not active_docs:
+                return
+            for doc in active_docs:
+                bid = doc.get("batch_id")
+                if bid:
+                    _advance_scan_batch(bid)
+        except Exception as e:
+            logger.warning(f"Batch dispatcher loop error: {e}")
+        time.sleep(poll)
+
+
+def _ensure_batch_dispatcher_running() -> None:
+    global _batch_dispatcher_thread
+    if _batch_dispatcher_thread is not None and _batch_dispatcher_thread.is_alive():
+        return
+    t = threading.Thread(target=_batch_dispatcher_loop, name="scan-batch-dispatcher", daemon=True)
+    _batch_dispatcher_thread = t
+    t.start()
+
+
+def _resolve_batch_repo_list(req: BatchScanRequest) -> List[str]:
+    if req.scan_all:
+        seen = set()
+        repos_out: List[str] = []
+        for doc in db.get_collection("repo_settings").find({}, {"repo_name": 1}):
+            rn = doc.get("repo_name")
+            if rn and rn not in seen:
+                seen.add(rn)
+                repos_out.append(rn)
+        for doc in db.get_collection("scan_results").find({}, {"repo_name": 1}):
+            rn = doc.get("repo_name")
+            if rn and rn not in seen:
+                seen.add(rn)
+                repos_out.append(rn)
+        return sorted(repos_out)
+
+    cleaned: List[str] = []
+    seen = set()
+    for raw in req.repos or []:
+        parts = str(raw or "").strip().split("/")
+        if len(parts) != 2:
+            raise HTTPException(status_code=400, detail=f"Invalid repository name: {raw!r}")
+        validated = _safe_repo_name(parts[0], parts[1])
+        if validated not in seen:
+            seen.add(validated)
+            cleaned.append(validated)
+    return cleaned
+
+
+@router.get("/repos/cluster-capacity")
+async def get_cluster_capacity() -> Dict[str, Any]:
+    """Return live hybrid cluster capacity, headroom, backpressure, and available parallel job slots."""
+    local_active_scan = None
+    if not k8s_client.is_in_cluster():
+        try:
+            local_active_scan = len(
+                list(db.get_collection("manual_jobs").find({"status": "RUNNING"}, {"_id": 1}))
+            )
+        except Exception:
+            local_active_scan = 0
+    return k8s_client.get_cluster_capacity_summary(active_scan_jobs=local_active_scan)
+
+
+@router.post("/repos/scan-batch", status_code=202)
+async def create_scan_batch(payload: BatchScanRequest) -> Dict[str, Any]:
+    """Queue a cluster-aware multi-repo parallel scan batch."""
+    repo_names = _resolve_batch_repo_list(payload)
+    if not repo_names:
+        raise HTTPException(status_code=400, detail="No repositories selected for batch scan.")
+
+    batch_id = f"batch_{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    now = _utc_now_iso()
+    items = [
+        {
+            "repo_name": rn,
+            "status": "QUEUED",
+            "job_name": "",
+            "execution_mode": k8s_client.resolve_execution_mode(),
+            "error": "",
+            "updated_at": now,
+        }
+        for rn in repo_names
+    ]
+    max_parallel = min(
+        int(payload.max_parallel or settings.MAX_CONCURRENT_SCAN_JOBS),
+        settings.MAX_CONCURRENT_SCAN_JOBS,
+    )
+    batch_doc: Dict[str, Any] = {
+        "batch_id": batch_id,
+        "status": "QUEUED",
+        "run_remediation": bool(payload.run_remediation),
+        "max_parallel": max_parallel,
+        "cancel_requested": False,
+        "items": items,
+        "counts": _compute_batch_counts(items),
+        "last_dispatch_reason": "",
+        "created_at": now,
+        "updated_at": now,
+    }
+    db.get_collection("scan_batches").insert_one(batch_doc)
+    batch_doc.pop("_id", None)
+
+    # Immediately dispatch whatever fits current cluster capacity
+    updated = _advance_scan_batch(batch_id) or batch_doc
+    if updated.get("status") in _ACTIVE_BATCH_STATUSES:
+        _ensure_batch_dispatcher_running()
+
+    return {
+        "message": f"Batch scan queued for {len(repo_names)} repository(ies).",
+        "batch": updated,
+    }
+
+
+@router.get("/repos/scan-batches")
+async def list_scan_batches(limit: int = Query(10, ge=1, le=50)) -> Dict[str, Any]:
+    """List recent multi-repo scan batches."""
+    cursor = (
+        db.get_collection("scan_batches")
+        .find({}, {"_id": 0})
+        .sort("created_at", -1)
+        .limit(limit)
+    )
+    batches = list(cursor)
+    return {"batches": batches, "count": len(batches)}
+
+
+@router.get("/repos/scan-batches/{batch_id}")
+async def get_scan_batch(batch_id: str) -> Dict[str, Any]:
+    """Return a single scan batch and advance reconciliation if active."""
+    col = db.get_collection("scan_batches")
+    doc = col.find_one({"batch_id": batch_id}, {"_id": 0})
+    if not doc:
+        raise HTTPException(status_code=404, detail=f"Scan batch '{batch_id}' not found.")
+    if doc.get("status") in _ACTIVE_BATCH_STATUSES:
+        advanced = _advance_scan_batch(batch_id)
+        if advanced:
+            doc = advanced
+    return doc
+
+
+@router.post("/repos/scan-batches/{batch_id}/cancel")
+async def cancel_scan_batch(batch_id: str) -> Dict[str, Any]:
+    """Cancel remaining queued repositories in a scan batch (running jobs finish cleanly)."""
+    col = db.get_collection("scan_batches")
+    doc = col.find_one({"batch_id": batch_id}, {"_id": 0})
+    if not doc:
+        raise HTTPException(status_code=404, detail=f"Scan batch '{batch_id}' not found.")
+    col.update_one(
+        {"batch_id": batch_id},
+        {"$set": {"cancel_requested": True, "updated_at": _utc_now_iso()}},
+    )
+    updated = _advance_scan_batch(batch_id)
+    return {"message": f"Cancelled remaining queued repos in batch '{batch_id}'.", "batch": updated}
 
 
 # ── Discovery & Listing ───────────────────────────────────────────────────────

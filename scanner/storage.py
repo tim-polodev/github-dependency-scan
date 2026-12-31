@@ -182,3 +182,17 @@ def save_ai_remediation_record(record):
         )
     except Exception as e:
         logger.error(f"Failed to save AI remediation audit record to MongoDB: {str(e)}")
+
+
+def load_scan_results_by_job_names(job_names):
+    """Load scan result documents produced by parallel worker Jobs."""
+    names = [n for n in (job_names or []) if n]
+    if not MONGO_URI or not names:
+        return []
+    try:
+        client = _get_mongo_client()
+        collection = client[MONGO_DB][MONGO_COLLECTION]
+        return list(collection.find({"job_name": {"$in": names}}, {"_id": 0}))
+    except Exception as e:
+        logger.warning(f"Failed to load parallel worker scan results: {str(e)}")
+        return []

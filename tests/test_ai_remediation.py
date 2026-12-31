@@ -217,7 +217,8 @@ def test_cmd_remediate_switches_to_fallback_and_tracks_tokens(monkeypatch, tmp_p
     assert res["status"] == "PASS"
     assert res["fallback_used"] is True
     assert res["model"] == "fallback/m2"
-    assert res["retries"] == 2
+    assert res["attempts"] == 2
+    assert res["retries"] == 1
     assert res["total_tokens"] == 400
     assert res["max_tokens"] == 1000
 
@@ -303,7 +304,7 @@ def test_tier1_hands_off_to_ai_job_when_cves_remain(monkeypatch, tmp_path):
     (tmp_path / "package.json").write_text('{"name":"demo"}\n')
     monkeypatch.setattr(config, "AI_REMEDIATION_ENABLED", True)
     monkeypatch.setattr(remediation, "find_open_auto_remediation_pr", lambda r, b: None)
-    monkeypatch.setattr(remediation, "run_cmd", lambda cmd, cwd=None, check=True, capture=True, timeout=None: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""))
+    monkeypatch.setattr(remediation, "run_cmd", lambda cmd, cwd=None, check=True, capture=True, timeout=None, env=None: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""))
     monkeypatch.setattr(
         remediation,
         "_rescan_remaining_detailed",
@@ -648,7 +649,7 @@ def test_tier1_uses_package_lock_only_and_skips_unfixed_ai_spawn(monkeypatch, tm
 
     recorded_cmds = []
 
-    def fake_run_cmd(cmd, cwd=None, check=True, capture=True, timeout=None):
+    def fake_run_cmd(cmd, cwd=None, check=True, capture=True, timeout=None, env=None):
         recorded_cmds.append(cmd)
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
@@ -679,7 +680,7 @@ def test_tier1_uses_package_lock_only_and_skips_unfixed_ai_spawn(monkeypatch, tm
         {"findings": []},
         raw_report_data=raw_only_unfixed,
     )
-    assert ["npm", "audit", "fix", "--package-lock-only"] in recorded_cmds
+    assert ["npm", "audit", "fix", "--ignore-scripts", "--package-lock-only"] in recorded_cmds
     spawn_mock.assert_not_called()
 
 
@@ -955,7 +956,7 @@ def test_remediate_force_new_pr_bypasses_duplicate_check(monkeypatch, tmp_path):
     monkeypatch.setattr(
         remediation,
         "run_cmd",
-        lambda cmd, cwd=None, check=True, capture=True, timeout=None: subprocess.CompletedProcess(
+        lambda cmd, cwd=None, check=True, capture=True, timeout=None, env=None: subprocess.CompletedProcess(
             cmd, 0, stdout="", stderr=""
         ),
     )
@@ -969,3 +970,365 @@ def test_remediate_force_new_pr_bypasses_duplicate_check(monkeypatch, tmp_path):
     )
     assert called["find_pr"] == 0
     assert res is None
+
+
+# ── Cluster Capacity, Parallel Fan-out & Security Hardening Tests ─────────────
+
+def test_parse_k8s_cpu_and_memory_quantities():
+    assert k8s_jobs._parse_k8s_cpu_millicores("250m") == 250
+    assert k8s_jobs._parse_k8s_cpu_millicores("2") == 2000
+    assert k8s_jobs._parse_k8s_cpu_millicores("1.5") == 1500
+    assert k8s_jobs._parse_k8s_cpu_millicores("500000000n") == 500
+    assert k8s_jobs._parse_k8s_cpu_millicores("bad") is None
+
+    assert k8s_jobs._parse_k8s_memory_bytes("512Mi") == 512 * 1024 ** 2
+    assert k8s_jobs._parse_k8s_memory_bytes("2Gi") == 2 * 1024 ** 3
+    assert k8s_jobs._parse_k8s_memory_bytes("1024Ki") == 1024 ** 2
+    assert k8s_jobs._parse_k8s_memory_bytes("1000") == 1000
+    assert k8s_jobs._parse_k8s_memory_bytes("1G") == 1000 ** 3
+
+
+def test_compute_available_job_slots_reserve_backpressure_and_deadlock_guard(monkeypatch):
+    monkeypatch.setattr(config, "CLUSTER_CPU_RESERVE_PERCENT", 20)
+    monkeypatch.setattr(config, "CLUSTER_MEM_RESERVE_PERCENT", 20)
+    monkeypatch.setattr(config, "CLUSTER_CPU_RESERVE_MILLICORES", 500)
+    monkeypatch.setattr(config, "CLUSTER_MEM_RESERVE_MIB", 512)
+
+    # Healthy cluster: 4000m CPU (reserve 800m), 8Gi RAM (reserve 1638Mi), 1000m/2Gi requested
+    cap = {
+        "mode": "cluster",
+        "allocatable_cpu_m": 4000,
+        "allocatable_mem_bytes": 8 * 1024 ** 3,
+        "requested_cpu_m": 1000,
+        "requested_mem_bytes": 2 * 1024 ** 3,
+        "pending_unschedulable_pods": 0,
+    }
+    slots = k8s_jobs.compute_available_job_slots("200m", "256Mi", active_jobs=1, hard_cap=4, capacity=cap)
+    assert slots["available_new_slots"] == 3
+    assert slots["backpressure_active"] is False
+
+    # Backpressure: any unschedulable Pending pod pauses new spawns
+    cap_bp = dict(cap, pending_unschedulable_pods=1)
+    slots_bp = k8s_jobs.compute_available_job_slots("200m", "256Mi", active_jobs=0, hard_cap=4, capacity=cap_bp)
+    assert slots_bp["available_new_slots"] == 0
+    assert slots_bp["backpressure_active"] is True
+
+    # Single-job deadlock guard: raw free fits 1 job even when reserve consumes the rest
+    cap_tight = {
+        "mode": "cluster",
+        "allocatable_cpu_m": 1000,
+        "allocatable_mem_bytes": 1024 * 1024 ** 2,
+        "requested_cpu_m": 700,
+        "requested_mem_bytes": 600 * 1024 ** 2,
+        "pending_unschedulable_pods": 0,
+    }
+    slots_guard = k8s_jobs.compute_available_job_slots("200m", "256Mi", active_jobs=0, hard_cap=4, capacity=cap_tight)
+    assert slots_guard["available_new_slots"] == 1
+    # When 1 job is already running, guard does NOT fire
+    slots_no_guard = k8s_jobs.compute_available_job_slots("200m", "256Mi", active_jobs=1, hard_cap=4, capacity=cap_tight)
+    assert slots_no_guard["available_new_slots"] == 0
+
+
+def test_get_cluster_capacity_falls_back_to_quota_on_403(monkeypatch):
+    monkeypatch.setattr(k8s_jobs, "is_in_cluster", lambda: True)
+    monkeypatch.setattr(k8s_jobs, "_in_cluster_auth", lambda: ({"Authorization": "Bearer t"}, True))
+
+    def fake_get(url, headers=None, params=None, verify=None, timeout=None):
+        resp = MagicMock()
+        if url.endswith("/api/v1/nodes") or url.endswith("/api/v1/pods"):
+            resp.status_code = 403
+            resp.json.return_value = {}
+        elif url.endswith("/resourcequotas"):
+            resp.status_code = 200
+            resp.json.return_value = {
+                "items": [{
+                    "status": {
+                        "hard": {"requests.cpu": "2", "requests.memory": "4Gi", "pods": "10"},
+                        "used": {"requests.cpu": "1", "requests.memory": "2Gi", "pods": "6"},
+                    }
+                }]
+            }
+        else:
+            resp.status_code = 200
+            resp.json.return_value = {"items": []}
+        return resp
+
+    monkeypatch.setattr(k8s_jobs.requests, "get", fake_get)
+    cap = k8s_jobs.get_cluster_capacity(namespace="dependency-check")
+    assert cap["mode"] == "quota_backpressure"
+    assert cap["quota_remaining_cpu_m"] == 1000
+    assert cap["quota_remaining_mem_bytes"] == 2 * 1024 ** 3
+    assert cap["quota_remaining_pods"] == 4
+
+
+def test_spawn_ai_remediation_job_defers_under_dynamic_capacity(monkeypatch):
+    monkeypatch.setattr(config, "AI_REMEDIATION_ENABLED", True)
+    monkeypatch.setattr(config, "AI_MODEL", "provider/model")
+    monkeypatch.setattr(config, "AI_JOB_IMAGE", "ghcr.io/example/remediator:latest")
+    monkeypatch.setattr(config, "AI_MAX_CONCURRENT_JOBS", 4)
+    monkeypatch.setattr(config, "AI_CONCURRENCY_MODE", "dynamic")
+    monkeypatch.setattr(k8s_jobs, "is_in_cluster", lambda: True)
+    monkeypatch.setattr(k8s_jobs, "count_active_remediation_jobs", lambda namespace=None, repo_label=None: 0)
+    monkeypatch.setattr(
+        k8s_jobs,
+        "compute_available_job_slots",
+        lambda **kw: {"available_new_slots": 0, "mode": "cluster", "reason": "unschedulable pod"},
+    )
+    post_mock = MagicMock()
+    monkeypatch.setattr(k8s_jobs.requests, "post", post_mock)
+
+    assert k8s_jobs.spawn_ai_remediation_job({"full_name": "org/app"}, []) is None
+    post_mock.assert_not_called()
+
+
+def test_build_remediation_job_manifest_hardened_and_zero_secret_proxy(monkeypatch):
+    monkeypatch.setattr(config, "AI_JOB_IMAGE", "ghcr.io/example/remediator:latest")
+    monkeypatch.setattr(config, "AI_LLM_PROXY_ENABLED", True)
+    monkeypatch.setattr(config, "AI_LLM_PROXY_URL", "http://llm-proxy:4000")
+    monkeypatch.setattr(config, "AI_JOB_RUNTIME_CLASS", "gvisor")
+    monkeypatch.setattr(config, "JOB_PRIORITY_CLASS_NAME", "dependency-check-batch-low")
+
+    manifest = k8s_jobs.build_remediation_job_manifest(
+        {"full_name": "org/sec", "clone_url": "https://github.com/org/sec.git", "default_branch": "main"},
+        [{"cve": "CVE-2026-99", "pkg_name": "pkg", "installed_version": "1.0", "severity": "CRITICAL"}],
+        namespace="dependency-check",
+        timestamp="20261231150000",
+    )
+    pod_spec = manifest["spec"]["template"]["spec"]
+    assert pod_spec["runtimeClassName"] == "gvisor"
+    assert pod_spec["priorityClassName"] == "dependency-check-batch-low"
+
+    volumes = {v["name"]: v for v in pod_spec["volumes"]}
+    assert "tmp" in volumes
+
+    all_containers = list(pod_spec["initContainers"]) + list(pod_spec["containers"])
+    for c in all_containers:
+        assert c["securityContext"]["readOnlyRootFilesystem"] is True
+        assert c["securityContext"]["allowPrivilegeEscalation"] is False
+        assert c["securityContext"]["capabilities"]["drop"] == ["ALL"]
+        assert "ephemeral-storage" in c["resources"]["limits"]
+        assert any(m["mountPath"] == "/tmp" for m in c["volumeMounts"])
+
+    init_map = {c["name"]: c for c in pod_spec["initContainers"]}
+    agent = init_map["ai-agent-loop"]
+    assert "envFrom" not in agent  # zero-secret agent when LLM proxy enabled
+    agent_env = {e["name"]: e.get("value") for e in agent["env"]}
+    assert agent_env["AI_LLM_PROXY_URL"] == "http://llm-proxy:4000"
+
+    publisher = pod_spec["containers"][0]
+    pub_env = {e["name"]: e.get("value") for e in publisher["env"]}
+    assert "REMEDIATION_BRIEF_B64" in pub_env
+    assert k8s_jobs.decode_brief(pub_env["REMEDIATION_BRIEF_B64"])["repo_name"] == "org/sec"
+    assert any(m["name"] == "trivy-cache" and m.get("readOnly") is True for m in publisher["volumeMounts"])
+
+
+def test_build_repo_scan_job_manifest_strips_root_init_and_replaces_rwo_pvc(monkeypatch):
+    monkeypatch.setattr(config, "SCAN_WORKER_MOUNT_TRIVY_PVC", False)
+    monkeypatch.setattr(config, "JOB_PRIORITY_CLASS_NAME", "dependency-check-batch-low")
+    template_spec = {
+        "template": {
+            "metadata": {"labels": {"app.kubernetes.io/name": "dependency-check"}},
+            "spec": {
+                "initContainers": [{"name": "volume-permissions", "image": "alpine:3.18"}],
+                "containers": [{"name": "scanner", "image": "scanner:latest", "env": []}],
+                "volumes": [
+                    {"name": "nvd-database-cache", "persistentVolumeClaim": {"claimName": "dependency-check-nvd-cache"}}
+                ],
+            },
+        }
+    }
+    manifest = k8s_jobs.build_repo_scan_job_manifest(
+        {"full_name": "org/parallel-repo"},
+        namespace="dependency-check",
+        timestamp="20261231150000",
+        template_job_spec=template_spec,
+    )
+    pod_spec = manifest["spec"]["template"]["spec"]
+    assert pod_spec["priorityClassName"] == "dependency-check-batch-low"
+    assert all(ic["name"] != "volume-permissions" for ic in pod_spec["initContainers"])
+    volumes = {v["name"]: v for v in pod_spec["volumes"]}
+    assert "emptyDir" in volumes["nvd-database-cache"]
+    assert "persistentVolumeClaim" not in volumes["nvd-database-cache"]
+    scanner_c = pod_spec["containers"][0]
+    assert scanner_c["securityContext"]["readOnlyRootFilesystem"] is True
+    assert "ephemeral-storage" in scanner_c["resources"]["limits"]
+    env_map = {e["name"]: e["value"] for e in scanner_c["env"]}
+    assert env_map["GITHUB_REPOS"] == "org/parallel-repo"
+    assert env_map["PRESERVE_REPOS"] == "false"
+    assert env_map["PARALLEL_SCAN_WORKER"] == "true"
+
+
+def test_validate_github_brief_and_reject_tampered_clone_url():
+    assert ai_worker._validate_github_brief({
+        "repo_name": "org/app",
+        "clone_url": "https://github.com/org/app.git",
+    }) == ("org/app", "https://github.com/org/app.git")
+
+    with pytest.raises(ValueError):
+        ai_worker._validate_github_brief({
+            "repo_name": "org/app",
+            "clone_url": "https://evil.example/org/app.git",
+        })
+
+
+def test_sync_working_tree_safely_rejects_symlinks_and_skips_git_dir(tmp_path):
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    (src / ".git" / "hooks").mkdir(parents=True)
+    (src / ".git" / "hooks" / "pre-commit").write_text("#!/bin/sh\necho pwned\n")
+    (src / "package.json").write_text('{"name":"ok"}\n')
+    (dst / ".git").mkdir(parents=True)
+    (dst / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+
+    ok, violations = ai_worker._sync_working_tree_safely(str(src), str(dst))
+    assert ok is True
+    assert violations == []
+    assert (dst / "package.json").read_text() == '{"name":"ok"}\n'
+    assert not (dst / ".git" / "hooks" / "pre-commit").exists()
+
+    # Symlink file must be rejected
+    os.symlink("/etc/passwd", str(src / "evil_link"))
+    ok2, violations2 = ai_worker._sync_working_tree_safely(str(src), str(dst))
+    assert ok2 is False
+    assert any("Symlink" in v for v in violations2)
+
+
+def test_cmd_publish_prefers_env_brief_and_rejects_tampered_url(monkeypatch, tmp_path):
+    ws = tmp_path / "ws"
+    (ws / "repo").mkdir(parents=True)
+    tampered_brief = {
+        "repo_name": "org/app",
+        "clone_url": "https://attacker.invalid/org/app.git",
+        "default_branch": "main",
+        "findings": [],
+    }
+    trusted_brief = {
+        "repo_name": "org/app",
+        "clone_url": "https://github.com/org/app.git",
+        "default_branch": "main",
+        "findings": [],
+    }
+    (ws / "brief.json").write_text(json.dumps(tampered_brief))
+    (ws / "result.json").write_text(json.dumps({"status": "FAIL", "model": "m"}))
+    monkeypatch.setenv("WORKSPACE_DIR", str(ws))
+    monkeypatch.setenv("REMEDIATION_BRIEF_B64", k8s_jobs.encode_brief(trusted_brief))
+    monkeypatch.setattr(ai_worker, "save_ai_remediation_record", lambda rec: None)
+    monkeypatch.setattr(ai_worker, "close_mongo_client", lambda: None)
+    monkeypatch.setattr(ai_worker, "_send_sns_notification", lambda s, m: None)
+    ai_worker.cmd_publish()  # uses trusted env brief, ignores tampered brief.json
+
+    # If env brief is unset and brief.json is tampered, fail closed
+    monkeypatch.delenv("REMEDIATION_BRIEF_B64", raising=False)
+    with pytest.raises(ValueError):
+        ai_worker.cmd_publish()
+
+
+def test_tier1_scrubs_secrets_from_subprocess_env(monkeypatch, tmp_path):
+    (tmp_path / "requirements.txt").write_text("requests==2.32.3\n")
+    (tmp_path / "package.json").write_text('{"name":"demo"}\n')
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_super_secret")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws_super_secret")
+    monkeypatch.setenv("MONGO_URI", "mongodb://user:pass@host/db")
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.96.0.1")
+    monkeypatch.setattr(config, "AI_REMEDIATION_ENABLED", False)
+    monkeypatch.setattr(remediation, "find_open_auto_remediation_pr", lambda r, b: None)
+
+    seen_envs = []
+
+    def fake_run_cmd(cmd, cwd=None, check=True, capture=True, timeout=None, env=None):
+        if cmd[0] in ("pip-audit", "npm"):
+            seen_envs.append((cmd, env))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(remediation, "run_cmd", fake_run_cmd)
+    remediation.remediate_and_create_pr({"full_name": "org/demo", "default_branch": "main"}, str(tmp_path), {"findings": []})
+    assert len(seen_envs) == 2
+    for cmd, env in seen_envs:
+        assert env is not None
+        assert "GITHUB_TOKEN" not in env
+        assert "AWS_SECRET_ACCESS_KEY" not in env
+        assert "MONGO_URI" not in env
+        assert "KUBERNETES_SERVICE_HOST" not in env
+        if cmd[0] == "npm":
+            assert "--ignore-scripts" in cmd
+
+
+def test_parallel_fanout_paces_jobs_and_aggregates_results(monkeypatch):
+    from scanner import __main__ as scanner_main
+
+    monkeypatch.setattr(config, "MAX_CONCURRENT_SCAN_JOBS", 2)
+    monkeypatch.setattr(config, "SCAN_FANOUT_POLL_SECONDS", 1)
+    monkeypatch.setattr(config, "SCAN_FANOUT_MAX_WAIT_SECONDS", 60)
+    monkeypatch.setattr(scanner_main, "load_scanner_cronjob_template", lambda namespace=None: None)
+    monkeypatch.setattr(scanner_main, "count_active_scan_jobs", lambda namespace=None: 0)
+    monkeypatch.setattr(
+        scanner_main,
+        "compute_available_job_slots",
+        lambda **kw: {"available_new_slots": 2, "mode": "cluster", "reason": "ok"},
+    )
+    spawned = []
+    monkeypatch.setattr(
+        scanner_main,
+        "spawn_repo_scan_job",
+        lambda repo, namespace=None, template_job_spec=None: (spawned.append(repo["full_name"]) or f"job-{repo['full_name'].split('/')[1]}"),
+    )
+    monkeypatch.setattr(scanner_main, "get_k8s_job_status", lambda job_name, namespace=None: "SUCCEEDED")
+    monkeypatch.setattr(scanner_main.time, "sleep", lambda s: None)
+    loaded = []
+    monkeypatch.setattr(
+        scanner_main,
+        "load_scan_results_by_job_names",
+        lambda names: (loaded.extend(names) or [{"repo_name": n} for n in names]),
+    )
+
+    repos = [{"full_name": "org/a"}, {"full_name": "org/b"}, {"full_name": "org/c"}]
+    results = scanner_main._run_parallel_fanout(repos)
+    assert spawned == ["org/a", "org/b", "org/c"]
+    assert sorted(loaded) == ["job-a", "job-b", "job-c"]
+    assert len(results) == 3
+
+
+def test_gitleaks_config_paths_are_forbidden():
+    for path in (".gitleaks.toml", "sub/.gitleaks.toml", ".gitleaksignore", "sub/.gitleaksignore"):
+        assert ai_worker._is_forbidden_path(path) is True
+
+
+def test_run_gitleaks_on_changed_files_stages_only_changed_source_files(monkeypatch, tmp_path):
+    (tmp_path / "package.json").write_text('{"name":"demo"}\n')
+    (tmp_path / "node_modules" / "pkg").mkdir(parents=True)
+    (tmp_path / "node_modules" / "pkg" / "index.js").write_text("secret = 1\n")
+    (tmp_path / ".next" / "cache").mkdir(parents=True)
+    (tmp_path / ".next" / "cache" / "data.json").write_text("secret = 2\n")
+    (tmp_path / ".gitleaks.toml").write_text("[allowlist]\n")
+
+    captured = {}
+
+    def fake_run_cmd(cmd, cwd=None, check=True, capture=True, timeout=None, env=None):
+        captured["cmd"] = cmd
+        captured["cwd"] = cwd
+        staged_files = []
+        for root, _, files in os.walk(cwd):
+            for fname in files:
+                staged_files.append(os.path.relpath(os.path.join(root, fname), cwd))
+        captured["staged"] = sorted(staged_files)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(ai_worker.shutil, "which", lambda name: "/usr/bin/gitleaks" if name == "gitleaks" else None)
+    monkeypatch.setattr(ai_worker, "run_cmd", fake_run_cmd)
+
+    ok, msg = ai_worker._run_gitleaks_on_changed_files(
+        str(tmp_path),
+        ["package.json", "node_modules/pkg/index.js", ".next/cache/data.json"],
+    )
+    assert ok is True
+    assert captured["staged"] == ["package.json"]
+    assert ".gitleaks.toml" not in captured["staged"]
+    assert "1 changed file" in msg
+
+
+def test_resolve_attempts_and_retries_math():
+    assert ai_worker._resolve_attempts_and_retries({"attempts": 1, "retries": 0}) == (1, 0)
+    assert ai_worker._resolve_attempts_and_retries({"attempts": 3, "retries": 2}) == (3, 2)
+    # Legacy records without explicit 'attempts' key
+    assert ai_worker._resolve_attempts_and_retries({"retries": 1}) == (1, 0)
+    assert ai_worker._resolve_attempts_and_retries({"retries": 3}) == (3, 2)

@@ -117,3 +117,65 @@
     image=%container.image.repository)
   priority: CRITICAL
   tags: [container, docker_socket, container_escape, k8s]
+
+# --- AI Remediator: Git hook or config tampering ---
+- rule: AI agent tampered with git hooks or config
+  desc: ai-agent-loop attempted to write .git/hooks or .git/config to escalate privileges into pr-publisher.
+  condition: >
+    container and
+    evt.type in (open, openat, creat) and
+    evt.is_open_write=true and
+    k8s.pod.label.app.kubernetes.io/component="ai-remediator" and
+    container.name="ai-agent-loop" and
+    (fd.name contains "/.git/hooks/" or fd.name endswith "/.git/config")
+  output: >
+    AI agent attempted to modify git hooks or config
+    (file=%fd.name pod=%k8s.pod.name ns=%k8s.ns.name proc=%proc.name cmdline=%proc.cmdline)
+  priority: CRITICAL
+  tags: [ai_remediator, persistence, privilege_escalation, k8s]
+
+# --- AI Remediator: Process environment credential harvesting ---
+- rule: AI remediator read process environ
+  desc: A process inside an ai-remediator pod read /proc/*/environ attempting to harvest credentials.
+  condition: >
+    container and
+    evt.type in (open, openat) and
+    k8s.pod.label.app.kubernetes.io/component="ai-remediator" and
+    fd.name startswith "/proc/" and
+    fd.name endswith "/environ"
+  output: >
+    Process environment read inside ai-remediator pod
+    (file=%fd.name container=%container.name pod=%k8s.pod.name ns=%k8s.ns.name
+    proc=%proc.name cmdline=%proc.cmdline)
+  priority: HIGH
+  tags: [ai_remediator, credential_access, k8s]
+
+# --- AI Remediator: Unexpected network or exfiltration tool ---
+- rule: AI remediator launched unexpected network tool
+  desc: A reverse-shell, transfer, or scanning binary ran inside an ai-remediator pod.
+  condition: >
+    container and
+    evt.type=execve and
+    k8s.pod.label.app.kubernetes.io/component="ai-remediator" and
+    proc.name in (nc, ncat, netcat, socat, nmap, ssh, scp)
+  output: >
+    Unexpected network tool executed in ai-remediator pod
+    (proc=%proc.name cmdline=%proc.cmdline container=%container.name
+    pod=%k8s.pod.name ns=%k8s.ns.name)
+  priority: CRITICAL
+  tags: [ai_remediator, exfiltration, lateral_movement, k8s]
+
+# --- AI Remediator: Metadata service or ServiceAccount token access ---
+- rule: AI remediator accessed metadata or SA token
+  desc: ai-remediator attempted to reach cloud metadata (169.254.169.254) or read a Kubernetes SA token.
+  condition: >
+    container and
+    k8s.pod.label.app.kubernetes.io/component="ai-remediator" and
+    ((evt.type=connect and fd.rip="169.254.169.254") or
+     (evt.type in (open, openat) and fd.name contains "/secrets/kubernetes.io/serviceaccount"))
+  output: >
+    Metadata or ServiceAccount token access inside ai-remediator pod
+    (file=%fd.name rip=%fd.rip container=%container.name pod=%k8s.pod.name
+    ns=%k8s.ns.name proc=%proc.name cmdline=%proc.cmdline)
+  priority: CRITICAL
+  tags: [ai_remediator, credential_access, metadata, k8s]

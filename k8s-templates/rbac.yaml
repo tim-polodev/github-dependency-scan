@@ -26,6 +26,9 @@ rules:
   - apiGroups: [""]
     resources: ["pods/log"]
     verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["resourcequotas"]
+    verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -42,3 +45,29 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: dependency-scanner-job-spawner
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: dependency-scanner-cluster-capacity-reader
+  labels:
+    app.kubernetes.io/name: dependency-check
+rules:
+  - apiGroups: [""]
+    resources: ["nodes", "pods"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: dependency-scanner-cluster-capacity-reader
+  labels:
+    app.kubernetes.io/name: dependency-check
+subjects:
+  - kind: ServiceAccount
+    name: dependency-scanner
+    namespace: dependency-check
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: dependency-scanner-cluster-capacity-reader

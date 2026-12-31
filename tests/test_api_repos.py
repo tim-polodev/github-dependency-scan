@@ -14,6 +14,7 @@ from api.models import (
     AISettingsOverride,
     AgentsMdPushRequest,
     AgentsMdUpdate,
+    BatchScanRequest,
     ManualPrRequest,
     ManualScanRequest,
     RepoSettingsUpdate,
@@ -440,3 +441,77 @@ def test_list_repositories_reconciles_pending_k8s_manual_jobs(monkeypatch):
 
     persisted = cols["manual_jobs"].find_one({"job_name": "manual-pr-org-ai-app-1"})
     assert persisted["status"] == "SUCCEEDED"
+
+
+def test_cluster_capacity_endpoint_local_mode(monkeypatch):
+    _setup_fake_db(monkeypatch, {"manual_jobs": [{"job_name": "j1", "status": "RUNNING"}]})
+    monkeypatch.setattr(k8s_client, "is_in_cluster", lambda: False)
+    monkeypatch.setattr(settings, "MAX_CONCURRENT_SCAN_JOBS", 4)
+
+    res = asyncio.run(repos_route.get_cluster_capacity())
+    assert res["mode"] == "local"
+    assert res["active_scan_jobs"] == 1
+    assert res["available_scan_slots"] == 3
+
+
+def test_batch_scan_dispatches_within_available_slots_and_cancels(monkeypatch):
+    _setup_fake_db(
+        monkeypatch,
+        {
+            "repo_settings": [
+                {"repo_name": "org/r1"},
+                {"repo_name": "org/r2"},
+                {"repo_name": "org/r3"},
+            ]
+        },
+    )
+    monkeypatch.setattr(settings, "MAX_CONCURRENT_SCAN_JOBS", 4)
+    monkeypatch.setattr(k8s_client, "is_in_cluster", lambda: False)
+    monkeypatch.setattr(k8s_client, "resolve_execution_mode", lambda: "k8s")
+    monkeypatch.setattr(repos_route, "_ensure_batch_dispatcher_running", lambda: None)
+
+    cap_state = {"slots": 2, "backpressure": False}
+    monkeypatch.setattr(
+        k8s_client,
+        "get_cluster_capacity_summary",
+        lambda active_scan_jobs=None: {
+            "mode": "cluster",
+            "available_scan_slots": 0 if cap_state["backpressure"] else cap_state["slots"],
+            "backpressure_active": cap_state["backpressure"],
+            "reason": "backpressure" if cap_state["backpressure"] else "ok",
+        },
+    )
+    triggered = []
+    monkeypatch.setattr(
+        k8s_client,
+        "trigger_manual_scan_job",
+        lambda repo_name, force_new_pr=False, run_remediation=True, on_local_complete=None, batch_id=None: (
+            triggered.append((repo_name, batch_id))
+            or {"job_name": f"manual-scan-{repo_name.split('/')[1]}", "execution_mode": "k8s", "namespace": "ns"}
+        ),
+    )
+
+    resp = asyncio.run(
+        repos_route.create_scan_batch(BatchScanRequest(scan_all=True, run_remediation=True))
+    )
+    batch = resp["batch"]
+    assert batch["counts"]["total"] == 3
+    assert batch["counts"]["running"] == 2
+    assert batch["counts"]["queued"] == 1
+    assert [t[0] for t in triggered] == ["org/r1", "org/r2"]
+
+    # Simulate cluster full / backpressure so org/r3 stays queued on poll
+    cap_state["backpressure"] = True
+
+    # List & get batch endpoints
+    listed = asyncio.run(repos_route.list_scan_batches(limit=5))
+    assert listed["count"] == 1
+    fetched = asyncio.run(repos_route.get_scan_batch(batch["batch_id"]))
+    assert fetched["batch_id"] == batch["batch_id"]
+    assert fetched["counts"]["queued"] == 1
+    assert fetched["last_dispatch_reason"] == "backpressure"
+
+    # Cancel remaining queued item
+    cancelled = asyncio.run(repos_route.cancel_scan_batch(batch["batch_id"]))
+    assert cancelled["batch"]["counts"]["cancelled"] == 1
+    assert cancelled["batch"]["counts"]["queued"] == 0

@@ -24,6 +24,25 @@ from scanner.utils import redact_secrets, run_cmd
 _GIT_TIMEOUT_SECONDS = 120
 
 
+def _get_writable_trivy_cache():
+    """Return a writable Trivy cache dir (BoltDB requires O_RDWR even with --skip-db-update)."""
+    src = TRIVY_CACHE_DIR
+    dst = "/tmp/trivy-cache"
+    if os.path.isdir(src):
+        try:
+            probe = os.path.join(src, ".write_test")
+            with open(probe, "w") as f:
+                f.write("")
+            os.remove(probe)
+            return src
+        except OSError:
+            if not os.path.isdir(os.path.join(dst, "db")):
+                os.makedirs(dst, exist_ok=True)
+                shutil.copytree(src, dst, dirs_exist_ok=True)
+            return dst
+    return src
+
+
 def scan_repository(repo):
     """Clone, scan with Trivy FS, and parse results of a repository."""
     repo_name = repo['full_name']
@@ -87,12 +106,13 @@ def scan_repository(repo):
         with StageLogCollector(max_chars=config.MAX_STAGE_LOG_CHARS) as scan_stage:
             logger.info(f"Running Trivy FS scan on {repo_name}...")
             report_file = os.path.join(report_dir, "trivy-report.json")
+            cache_dir = _get_writable_trivy_cache()
             cmd = [
                 "trivy", "fs",
                 "--scanners", "vuln",
                 "--format", "json",
                 "--output", report_file,
-                "--cache-dir", TRIVY_CACHE_DIR,
+                "--cache-dir", cache_dir,
                 "--skip-db-update",
                 "--quiet",
                 "--skip-dirs", "node_modules,.venv,venv,dist,build,.git,.scanner_venv",
