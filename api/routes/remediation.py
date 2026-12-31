@@ -52,7 +52,7 @@ async def list_ai_runs(
 ):
     """List recent Tier-2 AI remediation runs without large raw stage_logs blobs."""
     try:
-        collection = db.get_collection("ai_remediations")
+        collection = database.db.get_collection("ai_remediations")
         filter_query = {}
         if repo_name:
             filter_query["repo_name"] = {"$regex": repo_name, "$options": "i"}
