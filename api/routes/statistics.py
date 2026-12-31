@@ -2,7 +2,7 @@ import logging
 from datetime import datetime, timedelta
 from typing import List
 from fastapi import APIRouter, Query, HTTPException
-from api.database import db
+from api import database
 from api.models import TrendPoint, RepoStats
 
 logger = logging.getLogger(__name__)
@@ -17,11 +17,12 @@ async def vulnerability_trends(
 ):
     """Get daily vulnerability trend from scan_results."""
     try:
-        collection = db.get_collection("scan_results")
+        collection = database.db.get_collection("scan_results")
 
         # Determine date range
         if not end_date:
-            latest = collection.find_one({}, sort=[("timestamp", -1)])
+            latest_docs = list(collection.find({}).sort("timestamp", -1).limit(1))
+            latest = latest_docs[0] if latest_docs else None
             if latest and latest.get("timestamp"):
                 end_dt = datetime.fromisoformat(str(latest["timestamp"]).replace("Z", "+00:00"))
                 end_date = end_dt.strftime("%Y-%m-%d")
@@ -75,13 +76,18 @@ async def vulnerability_trends(
 async def repository_statistics():
     """Get per-repository vulnerability breakdown."""
     try:
-        collection = db.get_collection("scan_results")
+        collection = database.db.get_collection("scan_results")
 
-        repos = collection.distinct("repo_name")
+        all_scans = list(collection.find({}))
+        repos = {
+            scan.get("repo_name")
+            for scan in all_scans
+            if scan.get("repo_name") is not None
+        }
         stats = []
 
         for repo in repos:
-            scans = list(collection.find({"repo_name": repo}))
+            scans = [scan for scan in all_scans if scan.get("repo_name") == repo]
 
             critical = 0
             high = 0
@@ -118,7 +124,7 @@ async def repository_statistics():
 async def overall_stats():
     """Overall scan statistics."""
     try:
-        collection = db.get_collection("scan_results")
+        collection = database.db.get_collection("scan_results")
 
         total_scans = collection.count_documents({})
         repos = collection.distinct("repo_name")
