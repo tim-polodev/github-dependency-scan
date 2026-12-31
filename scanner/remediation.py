@@ -114,24 +114,61 @@ def _rescan_remaining_detailed(repo_dir, ignore_unfixed=None):
 
 # ── Main remediation entry point ──────────────────────────────────────────────
 
-def remediate_and_create_pr(repo, temp_dir, report, raw_report_data=None):
+def remediate_and_create_pr(
+    repo,
+    temp_dir,
+    report,
+    raw_report_data=None,
+    repo_settings=None,
+    force_new_pr=None,
+):
     """Run Tier-1 deterministic remediation; escalate to Tier-2 AI Job if CVEs remain."""
     repo_name = repo['full_name']
     default_branch = repo.get('default_branch', 'main')
+    settings = repo_settings if isinstance(repo_settings, dict) else {}
+
+    if force_new_pr is not None:
+        effective_force_new_pr = bool(force_new_pr)
+    else:
+        effective_force_new_pr = (
+            os.getenv("FORCE_NEW_PR", "").lower() == "true" or bool(config.FORCE_NEW_PR)
+        )
+
+    effective_fix_breaking = (
+        bool(settings["fix_breaking_changes"])
+        if settings.get("fix_breaking_changes") is not None
+        else FIX_BREAKING_CHANGES
+    )
+    effective_ai_enabled = (
+        bool(settings["ai_remediation_enabled"])
+        if settings.get("ai_remediation_enabled") is not None
+        else config.AI_REMEDIATION_ENABLED
+    )
+    effective_ignore_unfixed = (
+        bool(settings["ai_ignore_unfixed"])
+        if settings.get("ai_ignore_unfixed") is not None
+        else config.AI_IGNORE_UNFIXED
+    )
 
     # 1. Check for an existing open auto-remediation PR BEFORE doing expensive work
-    existing_pr = find_open_auto_remediation_pr(repo_name, default_branch)
-    if existing_pr:
+    if not effective_force_new_pr:
+        existing_pr = find_open_auto_remediation_pr(repo_name, default_branch)
+        if existing_pr:
+            logger.info(
+                f"[{repo_name}] An auto-remediation PR (#{existing_pr['number']}, "
+                f"{existing_pr['html_url']}) is still open/not merged. "
+                f"Skipping remediation and duplicate PR creation."
+            )
+            return {
+                "action": "existing_pr",
+                "pr_url": existing_pr["html_url"],
+                "pr_number": existing_pr["number"],
+            }
+    else:
         logger.info(
-            f"[{repo_name}] An auto-remediation PR (#{existing_pr['number']}, "
-            f"{existing_pr['html_url']}) is still open/not merged. "
-            f"Skipping remediation and duplicate PR creation."
+            f"[{repo_name}] FORCE_NEW_PR enabled (confirmed manual PR request); "
+            f"bypassing duplicate open-PR check."
         )
-        return {
-            "action": "existing_pr",
-            "pr_url": existing_pr["html_url"],
-            "pr_number": existing_pr["number"],
-        }
 
     # 2. Run ecosystem-specific deterministic remediation tools (Tier 1)
     tier1_actions = []
@@ -160,7 +197,7 @@ def remediate_and_create_pr(repo, temp_dir, report, raw_report_data=None):
         npm_cmd = ["npm", "audit", "fix"]
         if os.path.isfile(os.path.join(temp_dir, "package-lock.json")):
             npm_cmd.append("--package-lock-only")
-        if FIX_BREAKING_CHANGES:
+        if effective_fix_breaking:
             npm_cmd.append("--force")
         npm_cmd_str = " ".join(npm_cmd)
         logger.info(f"[{repo_name}] Found package.json. Running {npm_cmd_str}...")
@@ -180,17 +217,23 @@ def remediate_and_create_pr(repo, temp_dir, report, raw_report_data=None):
         changed_files = filter_remediation_files(status_res.stdout)
 
         # 4. If Tier-2 AI remediation is enabled, re-scan with Trivy before opening a Tier-1 PR
-        if config.AI_REMEDIATION_ENABLED:
+        if effective_ai_enabled:
             remaining = None
             try:
-                remaining = _rescan_remaining_detailed(temp_dir)
+                if settings.get("ai_ignore_unfixed") is not None:
+                    remaining = _rescan_remaining_detailed(
+                        temp_dir,
+                        ignore_unfixed=effective_ignore_unfixed,
+                    )
+                else:
+                    remaining = _rescan_remaining_detailed(temp_dir)
             except Exception as e:
                 logger.warning(f"[{repo_name}] Tier-1 Trivy re-scan failed: {str(e)}")
             if remaining is None and raw_report_data is not None:
                 remaining = parse_trivy_detailed(
                     raw_report_data,
                     min_severity="HIGH",
-                    ignore_unfixed=config.AI_IGNORE_UNFIXED,
+                    ignore_unfixed=effective_ignore_unfixed,
                 )
 
             if remaining:
@@ -199,7 +242,15 @@ def remediate_and_create_pr(repo, temp_dir, report, raw_report_data=None):
                     f"{len(remaining)} HIGH/CRITICAL vulnerabilities unresolved."
                 )
                 logger.info(f"[{repo_name}] {summary} Spawning Tier-2 AI remediation Job...")
-                job_name = spawn_ai_remediation_job(repo, remaining, tier1_summary=summary)
+                if settings:
+                    job_name = spawn_ai_remediation_job(
+                        repo,
+                        remaining,
+                        tier1_summary=summary,
+                        repo_settings=settings,
+                    )
+                else:
+                    job_name = spawn_ai_remediation_job(repo, remaining, tier1_summary=summary)
                 if job_name:
                     return {"action": "ai_job_spawned", "job_name": job_name}
                 return None
@@ -268,7 +319,7 @@ def remediate_and_create_pr(repo, temp_dir, report, raw_report_data=None):
                 )
         findings_body = "\n".join(findings_list)
 
-        npm_fix_cmd = "npm audit fix --force" if FIX_BREAKING_CHANGES else "npm audit fix"
+        npm_fix_cmd = "npm audit fix --force" if effective_fix_breaking else "npm audit fix"
         pr_body = (
             f"This is an automated pull request to remediate HIGH/CRITICAL dependency vulnerabilities "
             f"found during the daily dependency scan.\n\n"

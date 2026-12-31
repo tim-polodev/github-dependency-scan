@@ -77,7 +77,65 @@ def _sanitize_text(text, max_len=400):
     return cleaned
 
 
-def build_brief(repo, findings, tier1_summary=""):
+_MEMORY_QTY_RE = re.compile(r"^([0-9]+)(Ki|Mi|Gi|M|G)$")
+
+
+def _parse_k8s_memory_bytes(qty):
+    """Parse a simple Kubernetes memory quantity string to bytes, or None."""
+    if not qty:
+        return None
+    match = _MEMORY_QTY_RE.match(str(qty).strip())
+    if not match:
+        return None
+    num = int(match.group(1))
+    unit = match.group(2)
+    mult = {
+        "Ki": 1024,
+        "Mi": 1024 ** 2,
+        "Gi": 1024 ** 3,
+        "M": 1000 ** 2,
+        "G": 1000 ** 3,
+    }[unit]
+    return num * mult
+
+
+def resolve_ai_job_settings(repo_settings=None):
+    """Merge global config defaults with non-empty per-repo overrides."""
+    s = repo_settings if isinstance(repo_settings, dict) else {}
+
+    def _pick(key, default):
+        val = s.get(key)
+        if val is None or val == "":
+            return default
+        return val
+
+    memory_limit = str(_pick("ai_job_memory_limit", config.AI_JOB_MEMORY_LIMIT))
+    memory_request = str(config.AI_JOB_MEMORY_REQUEST)
+    req_bytes = _parse_k8s_memory_bytes(memory_request)
+    lim_bytes = _parse_k8s_memory_bytes(memory_limit)
+    if req_bytes is not None and lim_bytes is not None and req_bytes > lim_bytes:
+        memory_request = memory_limit
+
+    return {
+        "ai_remediation_enabled": bool(_pick("ai_remediation_enabled", config.AI_REMEDIATION_ENABLED)),
+        "ai_model": str(_pick("ai_model", config.AI_MODEL)),
+        "ai_fallback_model": str(_pick("ai_fallback_model", config.AI_FALLBACK_MODEL)),
+        "ai_max_tokens": int(_pick("ai_max_tokens", config.AI_MAX_TOKENS)),
+        "ai_max_retries": int(_pick("ai_max_retries", config.AI_MAX_RETRIES)),
+        "ai_job_timeout_seconds": int(_pick("ai_job_timeout_seconds", config.AI_JOB_TIMEOUT_SECONDS)),
+        "ai_job_memory_request": memory_request,
+        "ai_job_memory_limit": memory_limit,
+        "ai_job_node_max_old_space_mb": int(
+            _pick("ai_job_node_max_old_space_mb", config.AI_JOB_NODE_MAX_OLD_SPACE_MB)
+        ),
+        "ai_ignore_unfixed": bool(_pick("ai_ignore_unfixed", config.AI_IGNORE_UNFIXED)),
+        "fix_breaking_changes": bool(_pick("fix_breaking_changes", config.FIX_BREAKING_CHANGES)),
+        "severity_threshold": str(_pick("severity_threshold", config.SEVERITY_THRESHOLD)).upper(),
+        "agents_md": str(s.get("agents_md") or "")[:32768],
+    }
+
+
+def build_brief(repo, findings, tier1_summary="", agents_md=""):
     """Build a sanitized, serializable remediation brief for the worker Job."""
     safe_findings = []
     for item in (findings or [])[:100]:
@@ -92,7 +150,7 @@ def build_brief(repo, findings, tier1_summary=""):
             "description": _sanitize_text(item.get("description"), 400),
         })
 
-    return {
+    brief = {
         "repo_name": repo["full_name"],
         "clone_url": repo.get("clone_url", f"https://github.com/{repo['full_name']}.git"),
         "default_branch": repo.get("default_branch", "main"),
@@ -100,6 +158,9 @@ def build_brief(repo, findings, tier1_summary=""):
         "tier1_summary": _sanitize_text(tier1_summary, 500),
         "findings": safe_findings,
     }
+    if agents_md and str(agents_md).strip():
+        brief["agents_md"] = str(agents_md)[:32768]
+    return brief
 
 
 def encode_brief(brief_dict):
@@ -165,13 +226,22 @@ def build_remediation_job_manifest(
     tier1_summary="",
     namespace=None,
     timestamp=None,
+    repo_settings=None,
 ):
     """Build a hardened, split-privilege batch/v1 Job manifest for AI remediation."""
     ns = namespace or resolve_namespace()
+    resolved = resolve_ai_job_settings(repo_settings)
     repo_name = repo["full_name"]
     repo_label = sanitize_repo_label(repo_name)
     job_name = sanitize_job_name(repo_name, timestamp=timestamp)
-    brief_b64 = encode_brief(build_brief(repo, findings, tier1_summary=tier1_summary))
+    brief_b64 = encode_brief(
+        build_brief(
+            repo,
+            findings,
+            tier1_summary=tier1_summary,
+            agents_md=resolved["agents_md"],
+        )
+    )
     image = config.AI_JOB_IMAGE
 
     common_container_security = {
@@ -182,49 +252,49 @@ def build_remediation_job_manifest(
     common_resources = {
         "requests": {
             "cpu": config.AI_JOB_CPU_REQUEST,
-            "memory": config.AI_JOB_MEMORY_REQUEST,
+            "memory": resolved["ai_job_memory_request"],
         },
         "limits": {
             "cpu": config.AI_JOB_CPU_LIMIT,
-            "memory": config.AI_JOB_MEMORY_LIMIT,
+            "memory": resolved["ai_job_memory_limit"],
         },
     }
     agent_env = [
         {"name": "WORKSPACE_DIR", "value": "/workspace"},
         {"name": "OPENCODE_CONFIG", "value": "/etc/opencode/opencode.json"},
-        {"name": "AI_MODEL", "value": config.AI_MODEL},
-        {"name": "AI_FALLBACK_MODEL", "value": config.AI_FALLBACK_MODEL},
-        {"name": "AI_MAX_TOKENS", "value": str(config.AI_MAX_TOKENS)},
-        {"name": "AI_MAX_RETRIES", "value": str(config.AI_MAX_RETRIES)},
+        {"name": "AI_MODEL", "value": resolved["ai_model"]},
+        {"name": "AI_FALLBACK_MODEL", "value": resolved["ai_fallback_model"]},
+        {"name": "AI_MAX_TOKENS", "value": str(resolved["ai_max_tokens"])},
+        {"name": "AI_MAX_RETRIES", "value": str(resolved["ai_max_retries"])},
         {
             "name": "AI_JOB_TIMEOUT_SECONDS",
-            "value": str(config.AI_JOB_TIMEOUT_SECONDS),
+            "value": str(resolved["ai_job_timeout_seconds"]),
         },
         {
             "name": "AI_IGNORE_UNFIXED",
-            "value": str(config.AI_IGNORE_UNFIXED).lower(),
+            "value": str(resolved["ai_ignore_unfixed"]).lower(),
         },
         {
             "name": "AI_JOB_NODE_MAX_OLD_SPACE_MB",
-            "value": str(config.AI_JOB_NODE_MAX_OLD_SPACE_MB),
+            "value": str(resolved["ai_job_node_max_old_space_mb"]),
         },
         {
             "name": "FIX_BREAKING_CHANGES",
-            "value": str(config.FIX_BREAKING_CHANGES).lower(),
+            "value": str(resolved["fix_breaking_changes"]).lower(),
         },
         {"name": "TRIVY_CACHE_DIR", "value": "/data/trivy-cache"},
-        {"name": "SEVERITY_THRESHOLD", "value": config.SEVERITY_THRESHOLD},
+        {"name": "SEVERITY_THRESHOLD", "value": resolved["severity_threshold"]},
         {"name": "PIP_NO_CACHE_DIR", "value": "1"},
         {"name": "NPM_CONFIG_CACHE", "value": "/tmp/.npm"},
         {"name": "HOME", "value": "/tmp/home"},
         {"name": "XDG_CONFIG_HOME", "value": "/tmp/home/.config"},
         {"name": "XDG_DATA_HOME", "value": "/tmp/home/.local/share"},
     ]
-    if config.AI_JOB_NODE_MAX_OLD_SPACE_MB > 0:
+    if resolved["ai_job_node_max_old_space_mb"] > 0:
         agent_env.append(
             {
                 "name": "NODE_OPTIONS",
-                "value": f"--max-old-space-size={config.AI_JOB_NODE_MAX_OLD_SPACE_MB}",
+                "value": f"--max-old-space-size={resolved['ai_job_node_max_old_space_mb']}",
             }
         )
 
@@ -244,7 +314,7 @@ def build_remediation_job_manifest(
             },
         },
         "spec": {
-            "activeDeadlineSeconds": config.AI_JOB_TIMEOUT_SECONDS,
+            "activeDeadlineSeconds": resolved["ai_job_timeout_seconds"],
             "backoffLimit": 0,
             "ttlSecondsAfterFinished": 93600,
             "template": {
@@ -386,7 +456,7 @@ def build_remediation_job_manifest(
                                     "name": "AI_REMEDIATION_COLLECTION",
                                     "value": config.AI_REMEDIATION_COLLECTION,
                                 },
-                                {"name": "AI_MAX_TOKENS", "value": str(config.AI_MAX_TOKENS)},
+                                {"name": "AI_MAX_TOKENS", "value": str(resolved["ai_max_tokens"])},
                             ],
                             "volumeMounts": [
                                 {"name": "workspace", "mountPath": "/workspace"},
@@ -410,15 +480,16 @@ def build_remediation_job_manifest(
     }
 
 
-def spawn_ai_remediation_job(repo, findings, tier1_summary=""):
+def spawn_ai_remediation_job(repo, findings, tier1_summary="", repo_settings=None):
     """Spawn an ephemeral K8s Job for Tier-2 AI remediation if limits allow.
 
     Returns the created Job name, or None if skipped or disabled.
     """
     repo_name = repo["full_name"]
-    if not config.AI_REMEDIATION_ENABLED:
+    resolved = resolve_ai_job_settings(repo_settings)
+    if not resolved["ai_remediation_enabled"]:
         return None
-    if not config.AI_MODEL:
+    if not resolved["ai_model"]:
         logger.warning(f"[{repo_name}] AI_REMEDIATION_ENABLED is true but AI_MODEL is empty; skipping.")
         return None
     if not config.AI_JOB_IMAGE:
@@ -449,6 +520,7 @@ def spawn_ai_remediation_job(repo, findings, tier1_summary=""):
             findings,
             tier1_summary=tier1_summary,
             namespace=ns,
+            repo_settings=repo_settings,
         )
         job_name = manifest["metadata"]["name"]
         headers, verify = _in_cluster_auth()
@@ -469,7 +541,7 @@ def spawn_ai_remediation_job(repo, findings, tier1_summary=""):
 
         logger.info(
             f"[{repo_name}] Spawned AI remediation Job '{job_name}' in namespace '{ns}' "
-            f"(model={config.AI_MODEL}, max_tokens={config.AI_MAX_TOKENS})."
+            f"(model={resolved['ai_model']}, max_tokens={resolved['ai_max_tokens']})."
         )
         return job_name
     except Exception as e:

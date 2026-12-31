@@ -850,3 +850,122 @@ def test_reconcile_oomkilled_remediation_jobs(monkeypatch):
     assert len(patched) == 1
     assert patched[0][0].endswith("/jobs/ai-fix-oom")
     assert patched[0][1]["metadata"]["annotations"]["dependency-check/oom-reported"] == "true"
+
+
+def test_per_repo_ai_settings_override_manifest_and_clamp_memory(monkeypatch):
+    monkeypatch.setattr(config, "AI_JOB_IMAGE", "ghcr.io/example/remediator:latest")
+    monkeypatch.setattr(config, "AI_MODEL", "default/model")
+    monkeypatch.setattr(config, "AI_JOB_MEMORY_REQUEST", "512Mi")
+    monkeypatch.setattr(config, "AI_JOB_MEMORY_LIMIT", "2Gi")
+
+    manifest = k8s_jobs.build_remediation_job_manifest(
+        {"full_name": "org/small", "clone_url": "https://github.com/org/small.git", "default_branch": "main"},
+        [{"cve": "CVE-2026-1", "pkg_name": "pkg", "installed_version": "1.0", "severity": "HIGH"}],
+        namespace="dependency-check",
+        timestamp="20261231120000",
+        repo_settings={
+            "ai_model": "override/model-z",
+            "ai_max_tokens": 123456,
+            "ai_job_timeout_seconds": 600,
+            "ai_job_memory_limit": "256Mi",
+            "agents_md": "# Repo rules\n- Run npm test",
+        },
+    )
+    assert manifest["spec"]["activeDeadlineSeconds"] == 600
+    init_map = {c["name"]: c for c in manifest["spec"]["template"]["spec"]["initContainers"]}
+    agent = init_map["ai-agent-loop"]
+    assert agent["resources"]["limits"]["memory"] == "256Mi"
+    assert agent["resources"]["requests"]["memory"] == "256Mi"
+    env_vals = {e["name"]: e.get("value") for e in agent["env"]}
+    assert env_vals["AI_MODEL"] == "override/model-z"
+    assert env_vals["AI_MAX_TOKENS"] == "123456"
+
+    clone_env = {e["name"]: e.get("value") for e in init_map["clone-repo"]["env"]}
+    decoded = k8s_jobs.decode_brief(clone_env["REMEDIATION_BRIEF_B64"])
+    assert decoded["agents_md"] == "# Repo rules\n- Run npm test"
+
+
+def test_inject_centralized_agents_md_restores_cleanly(tmp_path):
+    agents_file = tmp_path / "AGENTS.md"
+
+    # Case 1: no original AGENTS.md -> created during context, deleted afterward
+    with ai_worker._inject_centralized_agents_md(str(tmp_path), "# Centralized"):
+        assert agents_file.exists()
+        assert "# Centralized" in agents_file.read_text()
+    assert not agents_file.exists()
+
+    # Case 2: original AGENTS.md exists -> appended during context, restored byte-for-byte
+    original = "# Existing Repo Guide\nKeep this.\n"
+    agents_file.write_text(original)
+    with ai_worker._inject_centralized_agents_md(str(tmp_path), "# Centralized Extra"):
+        content = agents_file.read_text()
+        assert "# Existing Repo Guide" in content
+        assert "# Centralized Extra" in content
+    assert agents_file.read_text() == original
+
+
+def test_ai_worker_persists_stage_logs_to_audit_record(monkeypatch, tmp_path):
+    ws = tmp_path / "ws"
+    repo_dir = ws / "repo"
+    repo_dir.mkdir(parents=True)
+    brief = {
+        "repo_name": "org/demo",
+        "clone_url": "https://github.com/org/demo.git",
+        "default_branch": "main",
+        "owner_login": "org",
+        "findings": [],
+    }
+    (ws / "brief.json").write_text(json.dumps(brief))
+    (ws / "result.json").write_text(json.dumps({
+        "repo_name": "org/demo",
+        "status": "FAIL",
+        "model": "prov/m1",
+        "failure_reason": "gate failed",
+        "gates": {"trivy_rescan": {"passed": False, "detail": "1 left"}},
+    }))
+
+    stage_dir = ws / "stage_logs"
+    stage_dir.mkdir(parents=True)
+    (stage_dir / "clone_repo.json").write_text(json.dumps({"status": "SUCCESS", "logs": "cloned ok"}))
+    (stage_dir / "ai_agent_loop.json").write_text(json.dumps({"status": "FAIL", "logs": "agent tried fix"}))
+
+    saved = []
+    monkeypatch.setenv("WORKSPACE_DIR", str(ws))
+    monkeypatch.setattr(ai_worker, "save_ai_remediation_record", lambda rec: saved.append(rec))
+    monkeypatch.setattr(ai_worker, "close_mongo_client", lambda: None)
+    monkeypatch.setattr(ai_worker, "_send_sns_notification", lambda s, m: None)
+
+    ai_worker.cmd_publish()
+    assert len(saved) == 1
+    stage_logs = saved[0]["stage_logs"]
+    assert stage_logs["clone_repo"]["status"] == "SUCCESS"
+    assert stage_logs["ai_agent_loop"]["status"] == "FAIL"
+    assert "pr_publisher" in stage_logs
+    assert stage_logs["pr_publisher"]["status"] == "FAIL"
+
+
+def test_remediate_force_new_pr_bypasses_duplicate_check(monkeypatch, tmp_path):
+    called = {"find_pr": 0}
+
+    def fake_find_pr(repo_name, base_branch):
+        called["find_pr"] += 1
+        return {"number": 7, "html_url": "https://github.com/org/demo/pull/7"}
+
+    monkeypatch.setattr(remediation, "find_open_auto_remediation_pr", fake_find_pr)
+    monkeypatch.setattr(
+        remediation,
+        "run_cmd",
+        lambda cmd, cwd=None, check=True, capture=True, timeout=None: subprocess.CompletedProcess(
+            cmd, 0, stdout="", stderr=""
+        ),
+    )
+    monkeypatch.setattr(config, "AI_REMEDIATION_ENABLED", False)
+
+    res = remediation.remediate_and_create_pr(
+        {"full_name": "org/demo", "default_branch": "main"},
+        str(tmp_path),
+        {"findings": []},
+        force_new_pr=True,
+    )
+    assert called["find_pr"] == 0
+    assert res is None

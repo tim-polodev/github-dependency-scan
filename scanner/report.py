@@ -25,13 +25,14 @@ def _extract_cvss_v3(vuln):
     return 0.0
 
 
-def parse_report(repo_name, report_data):
+def parse_report(repo_name, report_data, severity_threshold=None):
     """Parse Trivy JSON report and extract vulnerabilities above severity threshold."""
     findings = []
     seen = set()
     results = (report_data or {}).get("Results") or []
 
-    threshold_weight = get_severity_weight(SEVERITY_THRESHOLD)
+    effective_threshold = (severity_threshold or SEVERITY_THRESHOLD).upper()
+    threshold_weight = get_severity_weight(effective_threshold)
 
     severity_breakdown = {
         "CRITICAL": 0,
@@ -84,7 +85,7 @@ def parse_report(repo_name, report_data):
 
     logger.info(
         f"Scan complete for {repo_name}. "
-        f"Found {len(findings)} vulnerabilities matching threshold {SEVERITY_THRESHOLD}."
+        f"Found {len(findings)} vulnerabilities matching threshold {effective_threshold}."
     )
     return {
         "repo_name": repo_name,

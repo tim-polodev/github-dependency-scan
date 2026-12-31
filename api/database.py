@@ -1,8 +1,9 @@
 import logging
+import os
 import re
 from typing import Optional
 from pymongo import ASCENDING, DESCENDING, MongoClient
-from pymongo.errors import ServerSelectionTimeoutError, ConnectionFailure
+from pymongo.errors import ServerSelectionTimeoutError, ConnectionFailure, ConfigurationError
 from api.config import settings
 
 logger = logging.getLogger(__name__)
@@ -23,8 +24,20 @@ def ensure_indexes(database) -> None:
         database["execution_logs"].create_index([("start_time", DESCENDING)])
         database["ai_remediations"].create_index([("timestamp", DESCENDING)])
         database["ai_remediations"].create_index([("repo_name", ASCENDING), ("timestamp", DESCENDING)])
+        database["repo_settings"].create_index([("repo_name", ASCENDING)], unique=True)
+        database["manual_jobs"].create_index([("created_at", DESCENDING)])
+        database["manual_jobs"].create_index([("repo_name", ASCENDING), ("created_at", DESCENDING)])
     except Exception as e:
         logger.warning(f"Failed to ensure MongoDB indexes: {e}")
+
+
+def _resolve_database(client: MongoClient):
+    if os.getenv("MONGODB_DB_NAME") or os.getenv("MONGO_DB"):
+        return client[settings.MONGODB_DB_NAME]
+    try:
+        return client.get_default_database()
+    except ConfigurationError:
+        return client[settings.MONGODB_DB_NAME]
 
 
 class MongoDB:
@@ -47,7 +60,7 @@ class MongoDB:
             )
             # Verify connection
             cls.client.admin.command('ping')
-            ensure_indexes(cls.client.get_default_database())
+            ensure_indexes(_resolve_database(cls.client))
             logger.info("MongoDB connection established successfully")
             return cls.client
         except (ServerSelectionTimeoutError, ConnectionFailure) as e:
@@ -63,10 +76,10 @@ class MongoDB:
     
     @classmethod
     def get_db(cls):
-        """Get database from connection (uses URI default DB)."""
+        """Get database from connection (uses URI default DB or MONGODB_DB_NAME)."""
         if cls.client is None:
             cls.connect()
-        return cls.client.get_default_database()
+        return _resolve_database(cls.client)
     
     @classmethod
     def get_collection(cls, collection_name: str):

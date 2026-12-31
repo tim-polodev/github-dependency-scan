@@ -1,138 +1,119 @@
-.vulnerabilities-page {
-  padding: 0 10px;
+.vuln-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
 }
 
-.filters-bar {
+.sev-filter-group {
   display: flex;
-  gap: 12px;
-  margin-bottom: 16px;
+  gap: 6px;
   flex-wrap: wrap;
 }
 
-.filter-select,
-.filter-input {
-  padding: 8px 12px;
-  border: 1px solid #444;
-  border-radius: 4px;
-  background: #1e1e1e;
-  color: #ddd;
-  font-size: 14px;
-}
-
-.filter-input {
-  min-width: 200px;
-}
-
-.results-info {
-  color: #999;
-  font-size: 13px;
-  margin-bottom: 8px;
-}
-
-.vuln-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 13px;
-}
-
-.vuln-table th {
-  text-align: left;
-  padding: 10px 8px;
-  border-bottom: 2px solid #444;
-  color: #aaa;
-  font-weight: 600;
-}
-
-.vuln-table td {
-  padding: 8px;
-  border-bottom: 1px solid #333;
-  vertical-align: middle;
-}
-
-.cve-cell {
-  font-family: monospace;
+.sev-filter-pill {
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-canvas);
+  color: var(--text-secondary);
   font-size: 12px;
-  max-width: 220px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  cursor: default;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.12s ease;
+}
+
+.sev-filter-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.sev-filter-pill.active.all {
+  background: var(--text-primary);
+  border-color: var(--text-primary);
+  color: #fff;
+}
+
+.sev-filter-pill.active.critical {
+  background: var(--sev-critical);
+  border-color: var(--sev-critical);
+  color: #fff;
+}
+
+.sev-filter-pill.active.high {
+  background: var(--sev-high);
+  border-color: var(--sev-high);
+  color: #fff;
+}
+
+.sev-filter-pill.active.medium {
+  background: var(--sev-medium);
+  border-color: var(--sev-medium);
+  color: #fff;
+}
+
+.sev-filter-pill.active.low {
+  background: var(--sev-low);
+  border-color: var(--sev-low);
+  color: #fff;
+}
+
+.vuln-inputs {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ui-input {
+  padding: 7px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 13px;
+  min-width: 210px;
+}
+
+.ui-input:focus {
+  outline: 2px solid var(--accent-border);
+  border-color: var(--accent);
+}
+
+.results-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-bottom: 10px;
 }
 
 .dep-cell {
-  font-family: monospace;
   font-size: 12px;
-  max-width: 180px;
+  max-width: 240px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.severity-badge {
+.desc-cell {
+  font-size: 12px;
+  color: var(--text-secondary);
+  max-width: 300px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cvss-pill {
   display: inline-block;
-  padding: 2px 8px;
-  border-radius: 3px;
-  color: #fff;
   font-size: 11px;
-  font-weight: 600;
-  text-transform: uppercase;
-}
-
-.cvss-cell {
-  text-align: center;
-  font-weight: 600;
-}
-
-.repo-cell {
-  font-size: 12px;
-  color: #aaa;
-  max-width: 160px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.date-cell {
-  font-size: 12px;
-  color: #888;
-  white-space: nowrap;
-}
-
-.pagination {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 16px;
-  margin-top: 16px;
-}
-
-.pagination button {
-  padding: 6px 16px;
-  border: 1px solid #444;
+  font-weight: 700;
+  padding: 2px 7px;
   border-radius: 4px;
-  background: #2a2a2a;
-  color: #ddd;
-  cursor: pointer;
-  font-size: 13px;
 }
 
-.pagination button:disabled {
-  opacity: 0.4;
-  cursor: default;
-}
-
-.page-info {
-  color: #aaa;
-  font-size: 13px;
-}
-
-.loading-msg,
-.error-msg,
-.empty-msg {
-  color: #888;
-  padding: 20px 0;
-}
-
-.error-msg {
-  color: #e74c3c;
-}
+.cvss-crit { background: var(--sev-critical-soft); color: var(--sev-critical); }
+.cvss-high { background: var(--sev-high-soft); color: var(--sev-high); }
+.cvss-med { background: var(--sev-medium-soft); color: var(--sev-medium); }
+.cvss-low { background: var(--sev-low-soft); color: var(--sev-low); }
+.cvss-none { color: var(--text-muted); }

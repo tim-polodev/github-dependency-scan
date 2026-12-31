@@ -1,4 +1,4 @@
-FROM node:18-alpine as builder
+FROM node:18-alpine AS builder
 
 WORKDIR /app
 
@@ -12,27 +12,25 @@ RUN npm ci
 COPY dashboard/src src
 COPY dashboard/public public
 
-# Build the React app
+# Build the React app (uses relative /api/v1 proxied by nginx)
 ENV REACT_APP_API_URL=/api/v1
 RUN npm run build
 
-# Production stage
-FROM node:18-alpine
-
-WORKDIR /app
-
-# Install serve to run static files
-RUN npm install -g serve
+# Production stage (non-root UID 101 by default)
+FROM nginxinc/nginx-unprivileged:1.27-alpine
 
 # Copy built app from builder
-COPY --from=builder /app/build ./build
+COPY --from=builder /app/build /usr/share/nginx/html
 
-# Expose port
+# Copy nginx template for reverse-proxying /api/ and /health to the API container
+COPY dashboard/nginx.conf.template /etc/nginx/templates/default.conf.template
+
+ENV API_UPSTREAM=127.0.0.1:8000 \
+    NGINX_ENVSUBST_FILTER=API_UPSTREAM
+
 EXPOSE 3000
 
-# Health check
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD wget --quiet --tries=1 --spider http://localhost:3000/ || exit 1
+    CMD wget --quiet --tries=1 --spider http://127.0.0.1:3000/ || exit 1
 
-# Start the app
-CMD ["serve", "-s", "build", "-l", "3000"]
+CMD ["nginx", "-g", "daemon off;"]

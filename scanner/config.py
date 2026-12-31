@@ -51,6 +51,13 @@ TRIVY_CACHE_DIR = get_env_var("TRIVY_CACHE_DIR", os.path.join(DATA_DIR, "trivy-c
 CMD_TIMEOUT_SECONDS = int(get_env_var("CMD_TIMEOUT_SECONDS", "600"))
 HTTP_TIMEOUT_SECONDS = int(get_env_var("HTTP_TIMEOUT_SECONDS", "30"))
 MAX_LOG_BUFFER_CHARS = int(get_env_var("MAX_LOG_BUFFER_CHARS", "1048576"))
+MAX_STAGE_LOG_CHARS = int(get_env_var("MAX_STAGE_LOG_CHARS", "65536"))
+
+# ── Trigger Controls ──────────────────────────────────────────────────────────
+FORCE_NEW_PR = get_env_var("FORCE_NEW_PR", "false").lower() == "true"
+SKIP_REMEDIATION = get_env_var("SKIP_REMEDIATION", "false").lower() == "true"
+SCAN_TRIGGER_MODE = get_env_var("SCAN_TRIGGER_MODE", "scheduled")
+SCAN_JOB_NAME = get_env_var("SCAN_JOB_NAME", "")
 
 # ── AWS ───────────────────────────────────────────────────────────────────────
 AWS_REGION = get_env_var("AWS_REGION", "us-east-1")
@@ -88,6 +95,8 @@ MONGO_DB = get_env_var("MONGO_DB", "dependency_check")
 MONGO_COLLECTION = get_env_var("MONGO_COLLECTION", "scan_results")
 MONGO_LOGS_COLLECTION = get_env_var("MONGO_LOGS_COLLECTION", "execution_logs")
 AI_REMEDIATION_COLLECTION = get_env_var("AI_REMEDIATION_COLLECTION", "ai_remediations")
+MONGO_REPO_SETTINGS_COLLECTION = get_env_var("MONGO_REPO_SETTINGS_COLLECTION", "repo_settings")
+MONGO_GLOBAL_SETTINGS_COLLECTION = get_env_var("MONGO_GLOBAL_SETTINGS_COLLECTION", "global_settings")
 
 # ── Severity weighting for comparison ─────────────────────────────────────────
 SEVERITY_WEIGHTS = {

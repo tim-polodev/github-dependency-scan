@@ -1,54 +1,90 @@
-.header {
-  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-  color: white;
-  padding: 20px;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
-}
-
-.header-content {
+.topbar {
+  height: 58px;
+  min-height: 58px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  padding: 0 28px;
   display: flex;
+  align-items: center;
   justify-content: space-between;
-  align-items: center;
-  max-width: 100%;
+  gap: 16px;
 }
 
-.header-title h1 {
-  margin: 0;
-  font-size: 28px;
-  font-weight: 600;
-}
-
-.header-title p {
-  margin: 5px 0 0 0;
-  opacity: 0.9;
-  font-size: 14px;
-}
-
-.header-actions {
+.topbar-left {
   display: flex;
-  gap: 20px;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+.topbar-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.topbar-sep {
+  color: var(--border-strong);
+}
+
+.topbar-subtitle {
+  font-size: 13px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.topbar-right {
+  display: flex;
   align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
 }
 
-.version {
+.health-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-size: 12px;
-  opacity: 0.8;
-  background: rgba(255, 255, 255, 0.2);
-  padding: 4px 12px;
-  border-radius: 20px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  white-space: nowrap;
 }
 
-@media (max-width: 768px) {
-  .header {
-    padding: 15px;
-  }
+.health-pill.ok {
+  background: var(--status-pass-bg);
+  color: var(--status-pass-fg);
+  border-color: #bbf7d0;
+}
 
-  .header-title h1 {
-    font-size: 20px;
-  }
+.health-pill.bad {
+  background: var(--status-fail-bg);
+  color: var(--status-fail-fg);
+  border-color: #fecaca;
+}
 
-  .header-content {
-    flex-direction: column;
-    gap: 10px;
+.health-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: currentColor;
+}
+
+@media (max-width: 900px) {
+  .topbar-sep,
+  .topbar-subtitle {
+    display: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .topbar {
+    padding: 0 14px;
   }
 }

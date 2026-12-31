@@ -6,6 +6,7 @@ Subcommands:
   python3 -m scanner.ai_worker remediate (initContainer: OpenCode agent loop + 3 gates, NO GitHub token)
   python3 -m scanner.ai_worker publish   (main container: re-checks diff policy, opens PR on PASS or emails failure details via SNS on FAIL, audits)
 """
+from contextlib import contextmanager
 import datetime
 import fnmatch
 import json
@@ -28,7 +29,12 @@ from scanner.github import (
     github_post_with_connect_retry,
 )
 from scanner.k8s_jobs import decode_brief
-from scanner.logging_setup import logger
+from scanner.logging_setup import (
+    logger,
+    StageLogCollector,
+    write_stage_log_file,
+    read_stage_log_files,
+)
 from scanner.report import parse_trivy_detailed
 from scanner.storage import close_mongo_client, save_ai_remediation_record
 from scanner.utils import redact_secrets, run_cmd
@@ -152,6 +158,40 @@ def parse_opencode_json_output(raw_output):
     }
 
 
+@contextmanager
+def _inject_centralized_agents_md(repo_dir, agents_md):
+    """Temporarily expose centralized AGENTS.md to OpenCode and restore cleanly afterward."""
+    content = str(agents_md or "")
+    if not content.strip():
+        yield
+        return
+
+    path = os.path.join(repo_dir, "AGENTS.md")
+    had_original = os.path.isfile(path)
+    original_bytes = None
+    if had_original:
+        with open(path, "rb") as f:
+            original_bytes = f.read()
+        merged = original_bytes.decode("utf-8", errors="replace")
+        merged = f"{merged.rstrip()}\n\n<!-- Centralized Dashboard Instructions -->\n{content.strip()}\n"
+    else:
+        merged = f"{content.strip()}\n"
+
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(merged)
+        yield
+    finally:
+        try:
+            if had_original and original_bytes is not None:
+                with open(path, "wb") as f:
+                    f.write(original_bytes)
+            elif os.path.exists(path):
+                os.remove(path)
+        except OSError as e:
+            logger.warning(f"Failed to restore AGENTS.md after AI attempt: {str(e)}")
+
+
 def build_remediation_prompt(brief, feedback="", attempt=1, max_retries=3):
     """Construct a prompt-injection-resistant prompt for the OpenCode agent."""
     findings_json = json.dumps(brief.get("findings") or [], indent=2)
@@ -183,6 +223,12 @@ def build_remediation_prompt(brief, feedback="", attempt=1, max_retries=3):
             "- Respect the container memory limit and avoid raising Node heap sizes or running parallel heavy builds."
         )
 
+    agents_rule = (
+        "- Follow all repository-specific guidance provided in AGENTS.md.\n"
+        if str(brief.get("agents_md") or "").strip()
+        else ""
+    )
+
     return (
         f"You are fixing HIGH/CRITICAL dependency vulnerabilities in repository "
         f"'{brief.get('repo_name')}' (attempt {attempt}/{max_retries}).\n\n"
@@ -191,6 +237,7 @@ def build_remediation_prompt(brief, feedback="", attempt=1, max_retries=3):
         "- Do NOT modify .github/workflows/, .github/actions/, githooks, .env files, or secrets.\n"
         "- Do NOT delete test files or add .skip / xit / xdescribe / @pytest.mark.skip.\n"
         "- Do NOT run git push or create pull requests.\n"
+        f"{agents_rule}"
         f"{memory_rule}\n\n"
         "TASK:\n"
         "1. Upgrade vulnerable packages to fixed versions (or add transitive overrides/resolutions/constraints).\n"
@@ -532,201 +579,218 @@ def _run_tier1_and_refresh_baseline(repo_dir, repo_name):
 
 def cmd_clone():
     ws_root, repo_dir, brief_path, _ = _workspace_paths()
+    stage_dir = os.path.join(ws_root, "stage_logs")
     os.makedirs(ws_root, exist_ok=True)
-    b64_payload = os.getenv("REMEDIATION_BRIEF_B64", "")
-    if not b64_payload:
-        raise RuntimeError("REMEDIATION_BRIEF_B64 is missing.")
+    with StageLogCollector(max_chars=config.MAX_STAGE_LOG_CHARS) as stage:
+        try:
+            b64_payload = os.getenv("REMEDIATION_BRIEF_B64", "")
+            if not b64_payload:
+                raise RuntimeError("REMEDIATION_BRIEF_B64 is missing.")
 
-    brief = decode_brief(b64_payload)
-    raw_clone_url = brief["clone_url"]
+            brief = decode_brief(b64_payload)
+            raw_clone_url = brief["clone_url"]
 
-    if os.path.exists(repo_dir):
-        shutil.rmtree(repo_dir)
+            if os.path.exists(repo_dir):
+                shutil.rmtree(repo_dir)
 
-    logger.info(f"[{brief['repo_name']}] Cloning repository into shared workspace...")
-    run_cmd(
-        ["git", "clone", "--depth", "1", "--branch", brief["default_branch"], raw_clone_url, repo_dir],
-        timeout=_GIT_TIMEOUT,
-        env=get_git_auth_env(),
-    )
-    sha_res = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_dir, timeout=_GIT_TIMEOUT)
-    brief["base_sha"] = sha_res.stdout.strip()
+            logger.info(f"[{brief['repo_name']}] Cloning repository into shared workspace...")
+            run_cmd(
+                ["git", "clone", "--depth", "1", "--branch", brief["default_branch"], raw_clone_url, repo_dir],
+                timeout=_GIT_TIMEOUT,
+                env=get_git_auth_env(),
+            )
+            sha_res = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_dir, timeout=_GIT_TIMEOUT)
+            brief["base_sha"] = sha_res.stdout.strip()
 
-    with open(brief_path, "w") as f:
-        json.dump(brief, f, indent=2)
-    logger.info(f"[{brief['repo_name']}] Workspace prepared (base_sha={brief['base_sha'][:12]}).")
+            with open(brief_path, "w") as f:
+                json.dump(brief, f, indent=2)
+            logger.info(f"[{brief['repo_name']}] Workspace prepared (base_sha={brief['base_sha'][:12]}).")
+            stage.set_status("SUCCESS")
+        except Exception as e:
+            logger.error(f"Clone stage failed: {redact_secrets(str(e))}")
+            stage.set_status("FAIL")
+            raise
+        finally:
+            write_stage_log_file(stage_dir, "clone_repo", stage.to_dict(redact_fn=redact_secrets))
 
 
 # ── Subcommand 2: remediate ───────────────────────────────────────────────────
 
 def cmd_remediate():
-    _, repo_dir, brief_path, result_path = _workspace_paths()
-    with open(brief_path, "r") as f:
-        brief = json.load(f)
+    ws_root, repo_dir, brief_path, result_path = _workspace_paths()
+    stage_dir = os.path.join(ws_root, "stage_logs")
+    with StageLogCollector(max_chars=config.MAX_STAGE_LOG_CHARS) as stage:
+        status = "FAIL"
+        try:
+            with open(brief_path, "r") as f:
+                brief = json.load(f)
 
-    repo_name = brief["repo_name"]
-    primary_model = config.AI_MODEL
-    fallback_model = config.AI_FALLBACK_MODEL
-    max_retries = max(1, config.AI_MAX_RETRIES)
-    max_tokens = config.AI_MAX_TOKENS
-    start_mono = time.monotonic()
-    deadline = start_mono + max(120, config.AI_JOB_TIMEOUT_SECONDS - 180)
+            repo_name = brief["repo_name"]
+            primary_model = config.AI_MODEL
+            fallback_model = config.AI_FALLBACK_MODEL
+            max_retries = max(1, config.AI_MAX_RETRIES)
+            max_tokens = config.AI_MAX_TOKENS
+            start_mono = time.monotonic()
+            deadline = start_mono + max(120, config.AI_JOB_TIMEOUT_SECONDS - 180)
 
-    active_model = primary_model
-    fallback_used = False
-    total_input_tokens = 0
-    total_output_tokens = 0
-    attempts = 0
-    feedback = ""
-    last_summary = ""
-    gates = {}
-    status = "FAIL"
+            active_model = primary_model
+            fallback_used = False
+            total_input_tokens = 0
+            total_output_tokens = 0
+            attempts = 0
+            feedback = ""
+            last_summary = ""
+            gates = {}
 
-    # Align worker workspace with Tier-1 deterministic fixes before snapshotting target_cves
-    live_findings = _run_tier1_and_refresh_baseline(repo_dir, repo_name)
-    if live_findings is not None:
-        prompt_brief = dict(brief, findings=live_findings)
-        target_cves = {
-            (item.get("cve", ""), item.get("pkg_name", ""), item.get("target", ""))
-            for item in live_findings
-        }
-        logger.info(
-            f"[{repo_name}] Post-Tier-1 baseline in worker workspace: "
-            f"{len(live_findings)} HIGH/CRITICAL CVEs remaining."
-        )
-    else:
-        prompt_brief = brief
-        target_cves = {
-            (item.get("cve", ""), item.get("pkg_name", ""), item.get("target", ""))
-            for item in (brief.get("findings") or [])
-        }
+            # Align worker workspace with Tier-1 deterministic fixes before snapshotting target_cves
+            live_findings = _run_tier1_and_refresh_baseline(repo_dir, repo_name)
+            if live_findings is not None:
+                prompt_brief = dict(brief, findings=live_findings)
+                target_cves = {
+                    (item.get("cve", ""), item.get("pkg_name", ""), item.get("target", ""))
+                    for item in live_findings
+                }
+                logger.info(
+                    f"[{repo_name}] Post-Tier-1 baseline in worker workspace: "
+                    f"{len(live_findings)} HIGH/CRITICAL CVEs remaining."
+                )
+            else:
+                prompt_brief = brief
+                target_cves = {
+                    (item.get("cve", ""), item.get("pkg_name", ""), item.get("target", ""))
+                    for item in (brief.get("findings") or [])
+                }
 
-    # Short-circuit if Tier-1 alone cleared every HIGH/CRITICAL vulnerability
-    if live_findings is not None and not target_cves:
-        g1_ok, g1_msg = run_trivy_gate(repo_dir, target_cves)
-        g2_ok, g2_msg = run_build_test_gate(repo_dir) if g1_ok else (False, "Skipped (Gate 1 failed).")
-        g3_ok, g3_msg = run_security_diff_gate(repo_dir) if (g1_ok and g2_ok) else (False, "Skipped (prior gate failed).")
-        gates = {
-            "trivy_rescan": {"passed": g1_ok, "detail": redact_secrets(g1_msg)[:1000]},
-            "build_and_test": {"passed": g2_ok, "detail": redact_secrets(g2_msg)[:1000]},
-            "security_and_diff": {"passed": g3_ok, "detail": redact_secrets(g3_msg)[:1000]},
-        }
-        if g1_ok and g2_ok and g3_ok:
-            status = "PASS"
-            last_summary = "Resolved by Tier-1 deterministic audit fix inside worker."
-            logger.info(f"[{repo_name}] Tier-1 cleared all HIGH/CRITICAL CVEs and passed all 3 gates.")
-        else:
-            feedback = (
-                f"Gate 1 (Trivy): {'PASS' if g1_ok else 'FAIL'} - {g1_msg}\n"
-                f"Gate 2 (Build/Test): {'PASS' if g2_ok else 'FAIL'} - {g2_msg}\n"
-                f"Gate 3 (Security/Diff): {'PASS' if g3_ok else 'FAIL'} - {g3_msg}"
+            # Short-circuit if Tier-1 alone cleared every HIGH/CRITICAL vulnerability
+            if live_findings is not None and not target_cves:
+                g1_ok, g1_msg = run_trivy_gate(repo_dir, target_cves)
+                g2_ok, g2_msg = run_build_test_gate(repo_dir) if g1_ok else (False, "Skipped (Gate 1 failed).")
+                g3_ok, g3_msg = run_security_diff_gate(repo_dir) if (g1_ok and g2_ok) else (False, "Skipped (prior gate failed).")
+                gates = {
+                    "trivy_rescan": {"passed": g1_ok, "detail": redact_secrets(g1_msg)[:1000]},
+                    "build_and_test": {"passed": g2_ok, "detail": redact_secrets(g2_msg)[:1000]},
+                    "security_and_diff": {"passed": g3_ok, "detail": redact_secrets(g3_msg)[:1000]},
+                }
+                if g1_ok and g2_ok and g3_ok:
+                    status = "PASS"
+                    last_summary = "Resolved by Tier-1 deterministic audit fix inside worker."
+                    logger.info(f"[{repo_name}] Tier-1 cleared all HIGH/CRITICAL CVEs and passed all 3 gates.")
+                else:
+                    feedback = (
+                        f"Gate 1 (Trivy): {'PASS' if g1_ok else 'FAIL'} - {g1_msg}\n"
+                        f"Gate 2 (Build/Test): {'PASS' if g2_ok else 'FAIL'} - {g2_msg}\n"
+                        f"Gate 3 (Security/Diff): {'PASS' if g3_ok else 'FAIL'} - {g3_msg}"
+                    )
+
+            for attempt in range(1, max_retries + 1):
+                if status == "PASS":
+                    break
+
+                total_tokens = total_input_tokens + total_output_tokens
+                if max_tokens > 0 and total_tokens >= max_tokens:
+                    feedback = f"Token cap reached ({total_tokens:,} >= {max_tokens:,})."
+                    logger.warning(f"[{repo_name}] {feedback}")
+                    break
+
+                remaining_sec = deadline - time.monotonic()
+                if remaining_sec < 60:
+                    note = (
+                        f"Wall-clock time budget exhausted ({int(remaining_sec)}s left before publisher margin); "
+                        f"stopping so pr-publisher can finish."
+                    )
+                    logger.warning(f"[{repo_name}] {note}")
+                    feedback = f"{feedback}\n{note}".strip() if feedback else note
+                    break
+
+                attempt_timeout = max(60, int(remaining_sec - 30))
+                remaining_tokens = max(1, max_tokens - total_tokens) if max_tokens > 0 else None
+
+                attempts = attempt
+                prompt = build_remediation_prompt(prompt_brief, feedback=feedback, attempt=attempt, max_retries=max_retries)
+                logger.info(
+                    f"[{repo_name}] AI attempt {attempt}/{max_retries} using model={active_model} "
+                    f"(timeout={attempt_timeout}s, remaining_tokens={remaining_tokens or 'unlimited'})..."
+                )
+
+                with _inject_centralized_agents_md(repo_dir, brief.get("agents_md", "")):
+                    rc, parsed, stderr_tail = _run_opencode_attempt(
+                        active_model,
+                        prompt,
+                        repo_dir,
+                        timeout_seconds=attempt_timeout,
+                        max_tokens=remaining_tokens,
+                    )
+                total_input_tokens += parsed["input_tokens"]
+                total_output_tokens += parsed["output_tokens"]
+                if parsed["summary"]:
+                    last_summary = parsed["summary"]
+
+                if (rc != 0 or parsed["errors"]) and not fallback_used and fallback_model and rc != 124:
+                    logger.warning(
+                        f"[{repo_name}] Primary model '{active_model}' failed (rc={rc}); "
+                        f"switching to fallback '{fallback_model}'."
+                    )
+                    active_model = fallback_model
+                    fallback_used = True
+                    feedback = f"Previous model error: {stderr_tail or parsed['errors']}"
+                    continue
+
+                if rc != 0:
+                    feedback = f"OpenCode exited {rc}: {stderr_tail or parsed['errors']}"
+                    logger.warning(f"[{repo_name}] {feedback[:300]}")
+                    continue
+
+                # Run the 3 deterministic verification gates
+                g1_ok, g1_msg = run_trivy_gate(repo_dir, target_cves)
+                g2_ok, g2_msg = run_build_test_gate(repo_dir) if g1_ok else (False, "Skipped (Gate 1 failed).")
+                g3_ok, g3_msg = run_security_diff_gate(repo_dir) if (g1_ok and g2_ok) else (False, "Skipped (prior gate failed).")
+
+                gates = {
+                    "trivy_rescan": {"passed": g1_ok, "detail": redact_secrets(g1_msg)[:1000]},
+                    "build_and_test": {"passed": g2_ok, "detail": redact_secrets(g2_msg)[:1000]},
+                    "security_and_diff": {"passed": g3_ok, "detail": redact_secrets(g3_msg)[:1000]},
+                }
+
+                if g1_ok and g2_ok and g3_ok:
+                    status = "PASS"
+                    logger.info(f"[{repo_name}] All 3 verification gates PASSED on attempt {attempt}.")
+                    break
+
+                feedback = (
+                    f"Gate 1 (Trivy): {'PASS' if g1_ok else 'FAIL'} - {g1_msg}\n"
+                    f"Gate 2 (Build/Test): {'PASS' if g2_ok else 'FAIL'} - {g2_msg}\n"
+                    f"Gate 3 (Security/Diff): {'PASS' if g3_ok else 'FAIL'} - {g3_msg}"
+                )
+                logger.warning(f"[{repo_name}] Attempt {attempt} failed gates:\n{feedback[:600]}")
+
+            total_tokens = total_input_tokens + total_output_tokens
+            duration_seconds = round(max(0.0, time.monotonic() - start_mono), 1)
+            result = {
+                "repo_name": repo_name,
+                "status": status,
+                "model": active_model,
+                "primary_model": primary_model,
+                "fallback_used": fallback_used,
+                "retries": attempts,
+                "input_tokens": total_input_tokens,
+                "output_tokens": total_output_tokens,
+                "total_tokens": total_tokens,
+                "max_tokens": max_tokens,
+                "duration_seconds": duration_seconds,
+                "target_cve_count": len(target_cves),
+                "summary": last_summary,
+                "failure_reason": "" if status == "PASS" else redact_secrets(feedback)[:2000],
+                "gates": gates,
+            }
+            with open(result_path, "w") as f:
+                json.dump(result, f, indent=2)
+            logger.info(
+                f"[{repo_name}] Remediation finished: status={status}, retries={attempts}, "
+                f"tokens={total_tokens:,}/{max_tokens:,} ({total_input_tokens:,} in, {total_output_tokens:,} out)."
             )
-
-    for attempt in range(1, max_retries + 1):
-        if status == "PASS":
-            break
-
-        total_tokens = total_input_tokens + total_output_tokens
-        if max_tokens > 0 and total_tokens >= max_tokens:
-            feedback = f"Token cap reached ({total_tokens:,} >= {max_tokens:,})."
-            logger.warning(f"[{repo_name}] {feedback}")
-            break
-
-        remaining_sec = deadline - time.monotonic()
-        if remaining_sec < 60:
-            note = (
-                f"Wall-clock time budget exhausted ({int(remaining_sec)}s left before publisher margin); "
-                f"stopping so pr-publisher can finish."
-            )
-            logger.warning(f"[{repo_name}] {note}")
-            feedback = f"{feedback}\n{note}".strip() if feedback else note
-            break
-
-        attempt_timeout = max(60, int(remaining_sec - 30))
-        remaining_tokens = max(1, max_tokens - total_tokens) if max_tokens > 0 else None
-
-        attempts = attempt
-        prompt = build_remediation_prompt(prompt_brief, feedback=feedback, attempt=attempt, max_retries=max_retries)
-        logger.info(
-            f"[{repo_name}] AI attempt {attempt}/{max_retries} using model={active_model} "
-            f"(timeout={attempt_timeout}s, remaining_tokens={remaining_tokens or 'unlimited'})..."
-        )
-
-        rc, parsed, stderr_tail = _run_opencode_attempt(
-            active_model,
-            prompt,
-            repo_dir,
-            timeout_seconds=attempt_timeout,
-            max_tokens=remaining_tokens,
-        )
-        total_input_tokens += parsed["input_tokens"]
-        total_output_tokens += parsed["output_tokens"]
-        if parsed["summary"]:
-            last_summary = parsed["summary"]
-
-        if (rc != 0 or parsed["errors"]) and not fallback_used and fallback_model and rc != 124:
-            logger.warning(
-                f"[{repo_name}] Primary model '{active_model}' failed (rc={rc}); "
-                f"switching to fallback '{fallback_model}'."
-            )
-            active_model = fallback_model
-            fallback_used = True
-            feedback = f"Previous model error: {stderr_tail or parsed['errors']}"
-            continue
-
-        if rc != 0:
-            feedback = f"OpenCode exited {rc}: {stderr_tail or parsed['errors']}"
-            logger.warning(f"[{repo_name}] {feedback[:300]}")
-            continue
-
-        # Run the 3 deterministic verification gates
-        g1_ok, g1_msg = run_trivy_gate(repo_dir, target_cves)
-        g2_ok, g2_msg = run_build_test_gate(repo_dir) if g1_ok else (False, "Skipped (Gate 1 failed).")
-        g3_ok, g3_msg = run_security_diff_gate(repo_dir) if (g1_ok and g2_ok) else (False, "Skipped (prior gate failed).")
-
-        gates = {
-            "trivy_rescan": {"passed": g1_ok, "detail": redact_secrets(g1_msg)[:1000]},
-            "build_and_test": {"passed": g2_ok, "detail": redact_secrets(g2_msg)[:1000]},
-            "security_and_diff": {"passed": g3_ok, "detail": redact_secrets(g3_msg)[:1000]},
-        }
-
-        if g1_ok and g2_ok and g3_ok:
-            status = "PASS"
-            logger.info(f"[{repo_name}] All 3 verification gates PASSED on attempt {attempt}.")
-            break
-
-        feedback = (
-            f"Gate 1 (Trivy): {'PASS' if g1_ok else 'FAIL'} - {g1_msg}\n"
-            f"Gate 2 (Build/Test): {'PASS' if g2_ok else 'FAIL'} - {g2_msg}\n"
-            f"Gate 3 (Security/Diff): {'PASS' if g3_ok else 'FAIL'} - {g3_msg}"
-        )
-        logger.warning(f"[{repo_name}] Attempt {attempt} failed gates:\n{feedback[:600]}")
-
-    total_tokens = total_input_tokens + total_output_tokens
-    duration_seconds = round(max(0.0, time.monotonic() - start_mono), 1)
-    result = {
-        "repo_name": repo_name,
-        "status": status,
-        "model": active_model,
-        "primary_model": primary_model,
-        "fallback_used": fallback_used,
-        "retries": attempts,
-        "input_tokens": total_input_tokens,
-        "output_tokens": total_output_tokens,
-        "total_tokens": total_tokens,
-        "max_tokens": max_tokens,
-        "duration_seconds": duration_seconds,
-        "target_cve_count": len(target_cves),
-        "summary": last_summary,
-        "failure_reason": "" if status == "PASS" else redact_secrets(feedback)[:2000],
-        "gates": gates,
-    }
-    with open(result_path, "w") as f:
-        json.dump(result, f, indent=2)
-    logger.info(
-        f"[{repo_name}] Remediation finished: status={status}, retries={attempts}, "
-        f"tokens={total_tokens:,}/{max_tokens:,} ({total_input_tokens:,} in, {total_output_tokens:,} out)."
-    )
+            stage.set_status(status)
+        finally:
+            write_stage_log_file(stage_dir, "ai_agent_loop", stage.to_dict(redact_fn=redact_secrets))
 
 
 # ── Subcommand 3: publish ─────────────────────────────────────────────────────
@@ -814,139 +878,146 @@ def _git_push_with_retry(repo_dir, remote_url, refspec, repo_name, retries=3, ti
 
 
 def cmd_publish():
-    _, repo_dir, brief_path, result_path = _workspace_paths()
-    with open(brief_path, "r") as f:
-        brief = json.load(f)
-    with open(result_path, "r") as f:
-        result = json.load(f)
+    ws_root, repo_dir, brief_path, result_path = _workspace_paths()
+    stage_dir = os.path.join(ws_root, "stage_logs")
+    with StageLogCollector(max_chars=config.MAX_STAGE_LOG_CHARS) as stage:
+        with open(brief_path, "r") as f:
+            brief = json.load(f)
+        with open(result_path, "r") as f:
+            result = json.load(f)
 
-    repo_name = brief["repo_name"]
-    default_branch = brief.get("default_branch", "main")
-    headers = get_github_headers()
-    pr_url = ""
+        repo_name = brief["repo_name"]
+        default_branch = brief.get("default_branch", "main")
+        headers = get_github_headers()
+        pr_url = ""
 
-    # Defense-in-depth: independently re-verify diff policy before pushing
-    if result.get("status") == "PASS":
-        ok, violations, changed_files = check_diff_policy(repo_dir)
-        if not ok or not changed_files:
-            result["status"] = "FAIL"
-            result["failure_reason"] = (
-                "Publisher diff policy check failed: "
-                + ("; ".join(violations) if violations else "no modified files")
-            )
-
-    if result.get("status") == "PASS":
-        try:
-            timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H%M%S")
-            branch_name = f"dependency-check/ai-remediation-{timestamp}"
-
-            run_cmd(["git", "config", "user.name", "Dependency-Check AI Bot"], cwd=repo_dir, timeout=_GIT_TIMEOUT)
-            run_cmd(
-                ["git", "config", "user.email", "dependency-check-bot@users.noreply.github.com"],
-                cwd=repo_dir,
-                timeout=_GIT_TIMEOUT,
-            )
-            run_cmd(["git", "checkout", "-b", branch_name], cwd=repo_dir, timeout=_GIT_TIMEOUT)
-            run_cmd(["git", "add", "-A"], cwd=repo_dir, timeout=_GIT_TIMEOUT)
-            run_cmd(
-                ["git", "commit", "-m", "security: AI-remediated high/critical dependency vulnerabilities"],
-                cwd=repo_dir,
-                timeout=_GIT_TIMEOUT,
-            )
-            _git_push_with_retry(
-                repo_dir,
-                brief["clone_url"],
-                f"HEAD:refs/heads/{branch_name}",
-                repo_name,
-            )
-
-            cve_rows = "\n".join(
-                f"| {item['cve']} | {item['severity']} | `{item['pkg_name']}@{item['installed_version']}` | "
-                f"`{item['fixed_version'] or 'N/A'}` | `{item['target']}` |"
-                for item in (brief.get("findings") or [])
-            )
-            gates = result.get("gates") or {}
-            gate_lines = "\n".join(
-                f"- {'✅' if g.get('passed') else '❌'} **{name}**: {g.get('detail', '')}"
-                for name, g in gates.items()
-            )
-            in_tok = int(result.get("input_tokens") or 0)
-            out_tok = int(result.get("output_tokens") or 0)
-            total_tok = int(result.get("total_tokens") or (in_tok + out_tok))
-            max_tok = int(result.get("max_tokens") or config.AI_MAX_TOKENS)
-            pr_body = (
-                "Automated Pull Request generated by the sandboxed OpenCode AI remediation worker.\n\n"
-                "### Addressed Vulnerabilities\n"
-                "| CVE | Severity | Package | Fixed In | Target |\n"
-                "| --- | --- | --- | --- | --- |\n"
-                f"{cve_rows}\n\n"
-                "### Verification Gates\n"
-                f"{gate_lines}\n\n"
-                "### Agent Summary\n"
-                f"{result.get('summary') or 'No summary returned.'}\n\n"
-                "### Telemetry\n"
-                f"- Model: `{result.get('model')}` (fallback used: `{result.get('fallback_used')}`)\n"
-                f"- Retries: `{result.get('retries')}` | Tokens: `{total_tok:,}` / `{max_tok:,}` "
-                f"(`{in_tok:,}` in / `{out_tok:,}` out)\n\n"
-                "Please review all changes carefully before merging."
-            )
-            pr_res = github_post_with_connect_retry(
-                f"https://api.github.com/repos/{repo_name}/pulls",
-                headers=headers,
-                json={
-                    "title": "security: AI-remediated high/critical vulnerabilities",
-                    "head": branch_name,
-                    "base": default_branch,
-                    "body": pr_body,
-                },
-                timeout=config.HTTP_TIMEOUT_SECONDS,
-            )
-            if pr_res.status_code == 201:
-                pr_data = pr_res.json()
-                pr_url = pr_data.get("html_url", "")
-                pr_number = pr_data.get("number")
-                pr_author = (pr_data.get("user") or {}).get("login")
-                logger.info(f"[{repo_name}] Opened AI remediation PR #{pr_number}: {pr_url}")
-
-                reviewer = brief.get("owner_login")
-                if reviewer and pr_number:
-                    if pr_author and reviewer.lower() == pr_author.lower():
-                        logger.info(
-                            f"[{repo_name}] Skipping reviewer assignment for {reviewer} "
-                            f"(same user as PR author)."
-                        )
-                    else:
-                        rev_res = github_post_with_connect_retry(
-                            f"https://api.github.com/repos/{repo_name}/pulls/{pr_number}/requested_reviewers",
-                            headers=headers,
-                            json={"reviewers": [reviewer]},
-                            timeout=config.HTTP_TIMEOUT_SECONDS,
-                        )
-                        if rev_res.status_code != 201:
-                            logger.warning(
-                                f"[{repo_name}] Failed to assign reviewer {reviewer}: "
-                                f"{rev_res.status_code} - {rev_res.text}"
-                            )
-            else:
-                logger.error(f"[{repo_name}] Failed to open PR: {pr_res.status_code} - {pr_res.text}")
+        # Defense-in-depth: independently re-verify diff policy before pushing
+        if result.get("status") == "PASS":
+            ok, violations, changed_files = check_diff_policy(repo_dir)
+            if not ok or not changed_files:
                 result["status"] = "FAIL"
-                result["failure_reason"] = f"PR creation failed: {pr_res.status_code}"
-        except Exception as e:
-            safe_err = redact_secrets(str(e))
-            logger.error(f"[{repo_name}] Publisher error: {safe_err}")
-            result["status"] = "FAIL"
-            result["failure_reason"] = f"Publisher error: {safe_err}"
+                result["failure_reason"] = (
+                    "Publisher diff policy check failed: "
+                    + ("; ".join(violations) if violations else "no modified files")
+                )
 
-    in_tok = int(result.get("input_tokens") or 0)
-    out_tok = int(result.get("output_tokens") or 0)
-    total_tok = int(result.get("total_tokens") or (in_tok + out_tok))
-    max_tok = int(result.get("max_tokens") or config.AI_MAX_TOKENS)
+        if result.get("status") == "PASS":
+            try:
+                timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H%M%S")
+                branch_name = f"dependency-check/ai-remediation-{timestamp}"
 
-    if result.get("status") != "PASS":
-        logger.info(
-            f"[{repo_name}] AI remediation failed; skipping PR/Issue creation "
-            f"and sending details via SNS email."
-        )
+                run_cmd(["git", "config", "user.name", "Dependency-Check AI Bot"], cwd=repo_dir, timeout=_GIT_TIMEOUT)
+                run_cmd(
+                    ["git", "config", "user.email", "dependency-check-bot@users.noreply.github.com"],
+                    cwd=repo_dir,
+                    timeout=_GIT_TIMEOUT,
+                )
+                run_cmd(["git", "checkout", "-b", branch_name], cwd=repo_dir, timeout=_GIT_TIMEOUT)
+                run_cmd(["git", "add", "-A"], cwd=repo_dir, timeout=_GIT_TIMEOUT)
+                run_cmd(
+                    ["git", "commit", "-m", "security: AI-remediated high/critical dependency vulnerabilities"],
+                    cwd=repo_dir,
+                    timeout=_GIT_TIMEOUT,
+                )
+                _git_push_with_retry(
+                    repo_dir,
+                    brief["clone_url"],
+                    f"HEAD:refs/heads/{branch_name}",
+                    repo_name,
+                )
+
+                cve_rows = "\n".join(
+                    f"| {item['cve']} | {item['severity']} | `{item['pkg_name']}@{item['installed_version']}` | "
+                    f"`{item['fixed_version'] or 'N/A'}` | `{item['target']}` |"
+                    for item in (brief.get("findings") or [])
+                )
+                gates = result.get("gates") or {}
+                gate_lines = "\n".join(
+                    f"- {'✅' if g.get('passed') else '❌'} **{name}**: {g.get('detail', '')}"
+                    for name, g in gates.items()
+                )
+                in_tok = int(result.get("input_tokens") or 0)
+                out_tok = int(result.get("output_tokens") or 0)
+                total_tok = int(result.get("total_tokens") or (in_tok + out_tok))
+                max_tok = int(result.get("max_tokens") or config.AI_MAX_TOKENS)
+                pr_body = (
+                    "Automated Pull Request generated by the sandboxed OpenCode AI remediation worker.\n\n"
+                    "### Addressed Vulnerabilities\n"
+                    "| CVE | Severity | Package | Fixed In | Target |\n"
+                    "| --- | --- | --- | --- | --- |\n"
+                    f"{cve_rows}\n\n"
+                    "### Verification Gates\n"
+                    f"{gate_lines}\n\n"
+                    "### Agent Summary\n"
+                    f"{result.get('summary') or 'No summary returned.'}\n\n"
+                    "### Telemetry\n"
+                    f"- Model: `{result.get('model')}` (fallback used: `{result.get('fallback_used')}`)\n"
+                    f"- Retries: `{result.get('retries')}` | Tokens: `{total_tok:,}` / `{max_tok:,}` "
+                    f"(`{in_tok:,}` in / `{out_tok:,}` out)\n\n"
+                    "Please review all changes carefully before merging."
+                )
+                pr_res = github_post_with_connect_retry(
+                    f"https://api.github.com/repos/{repo_name}/pulls",
+                    headers=headers,
+                    json={
+                        "title": "security: AI-remediated high/critical vulnerabilities",
+                        "head": branch_name,
+                        "base": default_branch,
+                        "body": pr_body,
+                    },
+                    timeout=config.HTTP_TIMEOUT_SECONDS,
+                )
+                if pr_res.status_code == 201:
+                    pr_data = pr_res.json()
+                    pr_url = pr_data.get("html_url", "")
+                    pr_number = pr_data.get("number")
+                    pr_author = (pr_data.get("user") or {}).get("login")
+                    logger.info(f"[{repo_name}] Opened AI remediation PR #{pr_number}: {pr_url}")
+
+                    reviewer = brief.get("owner_login")
+                    if reviewer and pr_number:
+                        if pr_author and reviewer.lower() == pr_author.lower():
+                            logger.info(
+                                f"[{repo_name}] Skipping reviewer assignment for {reviewer} "
+                                f"(same user as PR author)."
+                            )
+                        else:
+                            rev_res = github_post_with_connect_retry(
+                                f"https://api.github.com/repos/{repo_name}/pulls/{pr_number}/requested_reviewers",
+                                headers=headers,
+                                json={"reviewers": [reviewer]},
+                                timeout=config.HTTP_TIMEOUT_SECONDS,
+                            )
+                            if rev_res.status_code != 201:
+                                logger.warning(
+                                    f"[{repo_name}] Failed to assign reviewer {reviewer}: "
+                                    f"{rev_res.status_code} - {rev_res.text}"
+                                )
+                else:
+                    logger.error(f"[{repo_name}] Failed to open PR: {pr_res.status_code} - {pr_res.text}")
+                    result["status"] = "FAIL"
+                    result["failure_reason"] = f"PR creation failed: {pr_res.status_code}"
+            except Exception as e:
+                safe_err = redact_secrets(str(e))
+                logger.error(f"[{repo_name}] Publisher error: {safe_err}")
+                result["status"] = "FAIL"
+                result["failure_reason"] = f"Publisher error: {safe_err}"
+
+        in_tok = int(result.get("input_tokens") or 0)
+        out_tok = int(result.get("output_tokens") or 0)
+        total_tok = int(result.get("total_tokens") or (in_tok + out_tok))
+        max_tok = int(result.get("max_tokens") or config.AI_MAX_TOKENS)
+
+        if result.get("status") != "PASS":
+            logger.info(
+                f"[{repo_name}] AI remediation failed; skipping PR/Issue creation "
+                f"and sending details via SNS email."
+            )
+
+        stage.set_status(result.get("status") or "FAIL")
+
+    stage_logs = read_stage_log_files(stage_dir)
+    stage_logs["pr_publisher"] = stage.to_dict(redact_fn=redact_secrets)
 
     raw_gates = result.get("gates") or {}
     compact_gates = {
@@ -972,6 +1043,7 @@ def cmd_publish():
         "pr_url": pr_url,
         "summary": (result.get("summary") or "")[:1000],
         "failure_reason": "" if result.get("status") == "PASS" else (result.get("failure_reason") or "")[:1000],
+        "stage_logs": stage_logs,
     }
     try:
         save_ai_remediation_record(audit_record)

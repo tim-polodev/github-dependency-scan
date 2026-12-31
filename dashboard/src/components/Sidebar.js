@@ -1,33 +1,55 @@
 import React from 'react';
 import { Link, useLocation } from 'react-router-dom';
+import { BugIcon, GridIcon, RepoIcon, ScanIcon, ShieldIcon, SparklesIcon, TrendIcon } from './Icons';
 import './Sidebar.css';
+
+const NAV_ITEMS = [
+  { path: '/', label: 'Overview', Icon: GridIcon },
+  { path: '/repos', label: 'Repos & AI', Icon: RepoIcon },
+  { path: '/vulnerabilities', label: 'Vulnerabilities', Icon: BugIcon },
+  { path: '/scans', label: 'Scans', Icon: ScanIcon },
+  { path: '/remediation', label: 'Remediation', Icon: SparklesIcon },
+  { path: '/trends', label: 'Trends', Icon: TrendIcon },
+];
 
 function Sidebar() {
   const location = useLocation();
 
-  const navItems = [
-    { path: '/', label: '📊 Dashboard', icon: 'dashboard' },
-    { path: '/scans', label: '🔎 Scans', icon: 'scans' },
-    { path: '/vulnerabilities', label: '⚠️ Vulnerabilities', icon: 'vulnerabilities' },
-    { path: '/remediation', label: '✅ Remediation', icon: 'remediation' },
-    { path: '/trends', label: '📈 Trends', icon: 'trends' },
-  ];
-
   return (
     <aside className="sidebar">
-      <nav className="sidebar-nav">
-        {navItems.map((item) => (
-          <Link
-            key={item.path}
-            to={item.path}
-            className={`nav-item ${location.pathname === item.path ? 'active' : ''}`}
-            title={item.label}
-          >
-            <span className="nav-icon">{item.label.split(' ')[0]}</span>
-            <span className="nav-label">{item.label.split(' ').slice(1).join(' ')}</span>
-          </Link>
-        ))}
+      <Link to="/" className="sidebar-brand">
+        <span className="brand-mark">
+          <ShieldIcon size={18} />
+        </span>
+        <span className="brand-text">
+          <span className="brand-name">DepCheck</span>
+          <span className="brand-tag">Trivy + AI Guard</span>
+        </span>
+      </Link>
+
+      <nav className="sidebar-nav" aria-label="Primary navigation">
+        {NAV_ITEMS.map(({ path, label, Icon }) => {
+          const isActive = location.pathname === path;
+          return (
+            <Link
+              key={path}
+              to={path}
+              className={`nav-item ${isActive ? 'active' : ''}`}
+              aria-current={isActive ? 'page' : undefined}
+              title={label}
+            >
+              <span className="nav-icon">
+                <Icon size={18} />
+              </span>
+              <span className="nav-label">{label}</span>
+            </Link>
+          );
+        })}
       </nav>
+
+      <div className="sidebar-footer">
+        <span className="sidebar-version">v2.0 · K8s Ready</span>
+      </div>
     </aside>
   );
 }
