@@ -6,6 +6,7 @@ import json
 import shutil
 import tempfile
 import subprocess
+import time
 
 from scanner import config
 from scanner.config import (
@@ -22,6 +23,28 @@ from scanner.storage import get_repo_ai_settings, save_to_mongodb
 from scanner.utils import redact_secrets, run_cmd
 
 _GIT_TIMEOUT_SECONDS = 120
+
+
+def _git_clone_with_retry(clone_url, dest_dir, repo_name, env, retries=3, timeout=_GIT_TIMEOUT_SECONDS):
+    """Shallow-clone with low-speed stall detection and retry backoff."""
+    cmd = [
+        "git",
+        "-c", "http.lowSpeedLimit=1024",
+        "-c", "http.lowSpeedTime=30",
+        "clone", "--depth", "1", "--single-branch", clone_url, dest_dir,
+    ]
+    for attempt in range(1, retries + 1):
+        try:
+            return run_cmd(cmd, timeout=timeout, env=env)
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as e:
+            shutil.rmtree(dest_dir, ignore_errors=True)
+            if attempt >= retries:
+                raise
+            logger.warning(
+                f"[{repo_name}] git clone attempt {attempt}/{retries} failed ({redact_secrets(str(e))}); "
+                f"retrying in {3 * attempt}s..."
+            )
+            time.sleep(3 * attempt)
 
 
 def _get_writable_trivy_cache():
@@ -94,11 +117,7 @@ def scan_repository(repo):
                 logger.info(f"Cloning {repo_name}...")
                 if PRESERVE_REPOS:
                     os.makedirs(os.path.dirname(temp_dir), exist_ok=True)
-                run_cmd(
-                    ["git", "clone", "--depth", "1", raw_clone_url, temp_dir],
-                    timeout=_GIT_TIMEOUT_SECONDS,
-                    env=git_env,
-                )
+                _git_clone_with_retry(raw_clone_url, temp_dir, repo_name, env=git_env)
         stage_logs["clone"] = clone_stage.to_dict(redact_fn=redact_secrets)
 
         report_data = None

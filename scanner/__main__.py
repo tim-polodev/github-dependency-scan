@@ -196,6 +196,7 @@ def main():
                     "Attempting scanning run with existing cached data..."
                 )
 
+        failed_repos = []
         if use_fanout:
             results = _run_parallel_fanout(repos)
         else:
@@ -204,6 +205,16 @@ def main():
                 res = scan_repository(repo)
                 if res:
                     results.append(res)
+                else:
+                    failed_repos.append(repo["full_name"])
+
+        if repos and not results:
+            logger.error(
+                f"All targeted repository scan(s) failed or timed out: "
+                f"{failed_repos or [r['full_name'] for r in repos]}"
+            )
+            status = "FAILED"
+            sys.exit(1)
 
         if not config.SKIP_SNS_ALERT:
             send_alert(results)

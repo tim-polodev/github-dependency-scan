@@ -207,18 +207,33 @@ def _sync_working_tree_safely(src_repo_dir, dst_repo_dir):
     return True, []
 
 
+def _git_clone_with_retry(clone_url, dest_dir, default_branch, repo_name, retries=3, timeout=_GIT_TIMEOUT):
+    """Shallow-clone with safe git config, low-speed stall detection, and retry backoff."""
+    cmd = _SAFE_GIT_PREFIX + [
+        "-c", "http.lowSpeedLimit=1024",
+        "-c", "http.lowSpeedTime=30",
+        "clone", "--depth", "1", "--single-branch", "--branch", default_branch, clone_url, dest_dir,
+    ]
+    for attempt in range(1, retries + 1):
+        try:
+            return run_cmd(cmd, timeout=timeout, env=get_git_auth_env())
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as e:
+            shutil.rmtree(dest_dir, ignore_errors=True)
+            if attempt >= retries:
+                raise
+            logger.warning(
+                f"[{repo_name}] git clone attempt {attempt}/{retries} failed ({redact_secrets(str(e))}); "
+                f"retrying in {3 * attempt}s..."
+            )
+            time.sleep(3 * attempt)
+
+
 def _prepare_clean_publish_repo(repo_dir, brief, tmp_root):
     """Clone a fresh clean copy with safe git config and sync regular files from repo_dir."""
-    _, clone_url = _validate_github_brief(brief)
+    repo_name, clone_url = _validate_github_brief(brief)
     default_branch = brief.get("default_branch", "main")
     clean_dir = os.path.join(tmp_root, "clean_repo")
-    run_cmd(
-        _SAFE_GIT_PREFIX + [
-            "clone", "--depth", "1", "--branch", default_branch, clone_url, clean_dir,
-        ],
-        timeout=_GIT_TIMEOUT,
-        env=get_git_auth_env(),
-    )
+    _git_clone_with_retry(clone_url, clean_dir, default_branch, repo_name)
     os.makedirs(clean_dir, exist_ok=True)
     ok, violations = _sync_working_tree_safely(repo_dir, clean_dir)
     if not ok:
@@ -800,11 +815,7 @@ def cmd_clone():
                 shutil.rmtree(repo_dir)
 
             logger.info(f"[{brief['repo_name']}] Cloning repository into shared workspace...")
-            run_cmd(
-                ["git", "clone", "--depth", "1", "--branch", brief["default_branch"], raw_clone_url, repo_dir],
-                timeout=_GIT_TIMEOUT,
-                env=get_git_auth_env(),
-            )
+            _git_clone_with_retry(raw_clone_url, repo_dir, brief["default_branch"], brief["repo_name"])
             sha_res = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_dir, timeout=_GIT_TIMEOUT)
             brief["base_sha"] = sha_res.stdout.strip()
 

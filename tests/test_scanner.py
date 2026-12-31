@@ -332,3 +332,56 @@ def test_storage_persists_remediation_and_execution_summary(monkeypatch):
     assert inserted["execution_logs"]["repos_scanned"] == 3
     assert inserted["execution_logs"]["ai_jobs_spawned"] == 1
     assert isinstance(inserted["execution_logs"]["duration_seconds"], float)
+
+
+def test_git_clone_with_retry_recovers_from_timeout(monkeypatch, tmp_path):
+    from scanner import repository
+
+    monkeypatch.setattr(repository.time, "sleep", lambda s: None)
+    dest = tmp_path / "repo"
+    attempts = {"n": 0}
+
+    def fake_run_cmd(cmd, cwd=None, check=True, capture=True, timeout=None, env=None):
+        attempts["n"] += 1
+        assert "http.lowSpeedLimit=1024" in cmd
+        assert "http.lowSpeedTime=30" in cmd
+        if attempts["n"] == 1:
+            dest.mkdir(parents=True, exist_ok=True)
+            (dest / "partial").write_text("stale")
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        assert not dest.exists(), "partial clone dir must be cleaned before retry"
+        dest.mkdir(parents=True, exist_ok=True)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(repository, "run_cmd", fake_run_cmd)
+    repository._git_clone_with_retry("https://github.com/org/repo.git", str(dest), "org/repo", env={})
+    assert attempts["n"] == 2
+    assert dest.exists()
+
+
+def test_main_exits_nonzero_when_all_repo_scans_fail(monkeypatch):
+    from scanner import __main__ as scanner_main
+
+    monkeypatch.setattr(scanner_main, "validate_scanner_config", lambda: None)
+    monkeypatch.setattr(scanner_main, "reconcile_oomkilled_remediation_jobs", lambda: None)
+    monkeypatch.setattr(
+        scanner_main,
+        "fetch_repositories",
+        lambda: [{"full_name": "org/repo", "clone_url": "https://github.com/org/repo.git"}],
+    )
+    monkeypatch.setattr(scanner_main, "run_cmd", lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, "", ""))
+    monkeypatch.setattr(scanner_main, "scan_repository", lambda repo: None)
+    monkeypatch.setattr(scanner_main, "send_alert", lambda res: None)
+    monkeypatch.setattr(scanner_main, "close_mongo_client", lambda: None)
+
+    saved = {}
+    monkeypatch.setattr(
+        scanner_main,
+        "save_execution_logs",
+        lambda start, status, summary=None: saved.update({"status": status, "summary": summary}),
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        scanner_main.main()
+    assert exc.value.code == 1
+    assert saved["status"] == "FAILED"
