@@ -653,16 +653,16 @@ def _trigger_k8s_manual_scan(
 
     volumes = pod_spec.setdefault("volumes", [])
     if not any(v.get("name") == "tmp" for v in volumes):
-        volumes.append({"name": "tmp", "emptyDir": {"sizeLimit": "1Gi"}})
+        volumes.append({"name": "tmp", "emptyDir": {"sizeLimit": "2Gi"}})
     if not settings.SCAN_WORKER_MOUNT_TRIVY_PVC:
         replaced = False
         for vol in volumes:
             if vol.get("name") == "nvd-database-cache" or "persistentVolumeClaim" in vol:
                 vol.pop("persistentVolumeClaim", None)
-                vol["emptyDir"] = {"sizeLimit": "2Gi"}
+                vol["emptyDir"] = {"sizeLimit": "3Gi"}
                 replaced = True
         if not replaced:
-            volumes.append({"name": "nvd-database-cache", "emptyDir": {"sizeLimit": "2Gi"}})
+            volumes.append({"name": "nvd-database-cache", "emptyDir": {"sizeLimit": "3Gi"}})
 
     annotations = {
         _ANNOTATION_REPO_NAME: repo_name,

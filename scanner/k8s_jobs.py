@@ -725,7 +725,7 @@ def build_remediation_job_manifest(
                     "limits": {
                         "cpu": "500m",
                         "memory": "512Mi",
-                        "ephemeral-storage": "1Gi",
+                        "ephemeral-storage": "3Gi",
                     },
                 },
                 "env": [
@@ -800,7 +800,7 @@ def build_remediation_job_manifest(
         ],
         "volumes": [
             {"name": "workspace", "emptyDir": {"sizeLimit": "4Gi"}},
-            {"name": "tmp", "emptyDir": {"sizeLimit": "1Gi"}},
+            {"name": "tmp", "emptyDir": {"sizeLimit": "3Gi"}},
             {
                 "name": "opencode-config",
                 "configMap": {"name": config.AI_OPENCODE_CONFIGMAP},
@@ -1333,7 +1333,7 @@ def build_repo_scan_job_manifest(repo, namespace=None, timestamp=None, template_
 
     volumes = pod_spec.setdefault("volumes", [])
     if not any(v.get("name") == "tmp" for v in volumes):
-        volumes.append({"name": "tmp", "emptyDir": {"sizeLimit": "1Gi"}})
+        volumes.append({"name": "tmp", "emptyDir": {"sizeLimit": "2Gi"}})
 
     if not config.SCAN_WORKER_MOUNT_TRIVY_PVC:
         # Replace RWO PVC with ephemeral emptyDir so multi-node parallel scans never hit Multi-Attach
@@ -1341,10 +1341,10 @@ def build_repo_scan_job_manifest(repo, namespace=None, timestamp=None, template_
         for vol in volumes:
             if vol.get("name") == "nvd-database-cache" or "persistentVolumeClaim" in vol:
                 vol.pop("persistentVolumeClaim", None)
-                vol["emptyDir"] = {"sizeLimit": "2Gi"}
+                vol["emptyDir"] = {"sizeLimit": "3Gi"}
                 replaced = True
         if not replaced:
-            volumes.append({"name": "nvd-database-cache", "emptyDir": {"sizeLimit": "2Gi"}})
+            volumes.append({"name": "nvd-database-cache", "emptyDir": {"sizeLimit": "3Gi"}})
 
     return {
         "apiVersion": "batch/v1",

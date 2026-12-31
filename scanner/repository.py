@@ -59,7 +59,12 @@ def _get_writable_trivy_cache():
             os.remove(probe)
             return src
         except OSError:
-            if not os.path.isdir(os.path.join(dst, "db")):
+            src_db = os.path.join(src, "db")
+            dst_db = os.path.join(dst, "db")
+            if os.path.isdir(src_db) and not os.path.isdir(dst_db):
+                os.makedirs(dst_db, exist_ok=True)
+                shutil.copytree(src_db, dst_db, dirs_exist_ok=True)
+            elif not os.path.isdir(dst_db):
                 os.makedirs(dst, exist_ok=True)
                 shutil.copytree(src, dst, dirs_exist_ok=True)
             return dst
