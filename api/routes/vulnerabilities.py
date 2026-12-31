@@ -2,7 +2,7 @@ import logging
 from datetime import datetime
 from typing import List
 from fastapi import APIRouter, Query, HTTPException
-from api.database import db
+from api import database
 from api.models import VulnerabilityItem, VulnerabilitySummary
 
 logger = logging.getLogger(__name__)
@@ -19,7 +19,7 @@ async def list_vulnerabilities(
 ):
     """List vulnerabilities flattened from scan findings."""
     try:
-        collection = db.get_collection("scan_results")
+        collection = database.db.get_collection("scan_results")
 
         # Build filter
         filter_query = {}
@@ -79,7 +79,7 @@ async def list_vulnerabilities(
 async def vulnerability_summary():
     """Get aggregated vulnerability counts by severity across all scans."""
     try:
-        collection = db.get_collection("scan_results")
+        collection = database.db.get_collection("scan_results")
 
         total = 0
         critical = 0

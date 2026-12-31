@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import List
 from fastapi import APIRouter, Query, HTTPException
 from bson import ObjectId
-from api.database import db
+from api import database
 from api.models import ScanMetadata, SeverityBreakdown
 
 logger = logging.getLogger(__name__)
@@ -20,7 +20,7 @@ async def list_scans(
 ):
     """List scans with pagination and optional filtering."""
     try:
-        collection = db.get_collection("scan_results")
+        collection = database.db.get_collection("scan_results")
 
         filter_query = {}
         if repo_name:
@@ -68,7 +68,7 @@ async def list_scans(
 async def get_scan(scan_id: str):
     """Retrieve a single scan with full details including findings."""
     try:
-        collection = db.get_collection("scan_results")
+        collection = database.db.get_collection("scan_results")
 
         try:
             object_id = ObjectId(scan_id)

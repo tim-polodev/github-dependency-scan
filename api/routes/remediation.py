@@ -1,6 +1,6 @@
 import logging
 from fastapi import APIRouter, Query, HTTPException
-from api.database import db
+from api import database
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -12,7 +12,7 @@ async def execution_status(
 ):
     """Get execution job status summary."""
     try:
-        collection = db.get_collection("execution_logs")
+        collection = database.db.get_collection("execution_logs")
 
         filter_query = {}
         if repo_name:
@@ -47,7 +47,7 @@ async def execution_status(
 async def job_detail(job_id: str):
     """Get a single execution job detail with full logs."""
     try:
-        collection = db.get_collection("execution_logs")
+        collection = database.db.get_collection("execution_logs")
 
         job = collection.find_one({"job_id": job_id})
 

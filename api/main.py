@@ -2,6 +2,7 @@ import time
 import logging
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from contextlib import asynccontextmanager
 
 from api.config import settings
@@ -84,6 +85,11 @@ def create_app() -> FastAPI:
             )
             raise
     
+    @app.options("/{full_path:path}", include_in_schema=False)
+    async def options_handler(full_path: str):
+        """Return 200 for non-preflight OPTIONS requests."""
+        return Response(status_code=200)
+
     # Import and include routes
     from api.routes import health, scans, vulnerabilities, remediation, statistics, grafana
     
